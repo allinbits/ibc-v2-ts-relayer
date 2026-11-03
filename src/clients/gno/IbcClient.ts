@@ -111,6 +111,13 @@ export type GnoIbcClientOptions = CreateWalletOptions & BaseIbcClientOptions & {
 
 /** Default deposit amount for Gno MsgRun transactions (in ugnot) */
 const GNO_DEFAULT_DEPOSIT = 3000000;
+/**
+ * Storage deposit cap of the ethrelay MsgCalls (in ugnot): a deposit is
+ * charged for the storage a call actually adds, and a receive can add far
+ * more than an update (the first receive of a denom creates its voucher
+ * token), so the cap is generous.
+ */
+const GNO_ETH_RELAY_MAX_DEPOSIT = 100_000_000;
 /** Maximum page size of the IBC core realm's paginated render views */
 
 const GNO_GAS_CREATE_CLIENT = 100_000_000;
@@ -1155,7 +1162,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       value: MsgCall.encode({
         caller,
         send: fundsToCoins(new Map()),
-        max_deposit: fundsToCoins((new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT)),
+        max_deposit: fundsToCoins((new Map()).set("ugnot", GNO_ETH_RELAY_MAX_DEPOSIT)),
         pkg_path: ETH_RELAY_REALM,
         func,
         args,
