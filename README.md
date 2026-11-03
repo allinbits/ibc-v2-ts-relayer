@@ -151,3 +151,53 @@ renders every amount, voucher balances included, as a decimal JSON string, never
 `gno.land/p/nt/grc20/v1` tokens registered in `gno.land/r/nt/grc20reg/v1`, with the decimals governance set for
 their denom. The relayer itself never parses an amount: packets travel as bytes; the e2e suite reads the renders
 as strings.
+
+## Arc (gno.land ⇄ Arc)
+
+[Arc](https://github.com/circlefin/arc-node) is Circle's EVM L1 (Malachite consensus, USDC gas, instant
+finality). It runs the same contracts as the Ethereum side, deployed unchanged, so gno.land → Arc is the
+Ethereum host path (`host.ts`: GnoLightClient updates, `recvPacket`/`ack`/`timeout` on the router), with gas
+priced by EIP-1559 and no chain fees to store. Arc → gno.land goes to the Arc light client of the IBC core realm
+(`gno.land/p/aib/ibc/lightclient/arc/v0` in gno-realms `feat/arc-ibc`, design in its ADR 0005): an update proves a
+block B from B's own state (the validator registry, by storage proofs) and certifies it with the commit
+certificate of B+1. Heights of an Arc client are `{0, Arc block number}`.
+
+Configuring a path (Arc testnet, chain id 5042002; the gno-side client ids are `arc-N`):
+
+```sh
+# the EVM key that pays USDC gas on Arc (a 0x private key or a mnemonic), and the gno.land key
+relayer add-mnemonic -c 5042002 -m 0x<private key>
+relayer add-mnemonic -c test-arc-1
+relayer add-gas-price -c test-arc-1 0.001ugnot
+# the Arc chain's settings: router, RPCs and the router's deployment block
+relayer add-arc-chain -c 5042002 -r <ICS26Router> -f <deploy block> \
+  [--cert-rpc https://rpc.testnet.arc.io] [-p https://rpc.drpc.testnet.arc.io]
+# existing clients: gno's Arc client arc-1, and the router's client of gno.land, client-0
+relayer add-existing-path --ibcv 2 -s test-arc-1 --st gno --surl <gno RPC> --squery <tx-indexer> \
+  -d 5042002 --dt arc --durl https://rpc.testnet.arc.io --sclient arc-1 --dclient client-0
+relayer relay
+```
+
+`add-path --ibcv 2 ... --dt arc` creates both clients instead (the Arc one with ethrelay `CreateArcClient`,
+trusting Arc's latest block, a 14-day trusting period, 90 s of clock drift and a 1/3 trust level) and registers
+the counterparties. One path relays both directions.
+
+- Arc's public RPCs serve `eth_getProof` at the latest block only. Every delivery from Arc therefore reads one
+  snapshot of the latest block, with the registry's proof and the router commitments it is about to prove,
+  identifies the block by its state root, retrying when the chain moves between the calls, updates gno's client
+  to it (`UpdateArcClient`), and sends its packets, acks or timeouts with proof height B, from that snapshot.
+  The validator set's storage nodes are sent only when the registry's storage root differs from the one the
+  client trusts (read from its render, `registry_storage_root`).
+- Certificates (`arc_getCertificate`) and proofs come from separate RPCs. On the testnet they default to the
+  official RPC (`https://rpc.testnet.arc.io`, certificates, no `eth_getProof`) and drpc
+  (`https://rpc.drpc.testnet.arc.io`, `eth_getProof` at `latest` and the snapshot's headers); elsewhere both
+  default to the path's node. Blockdaemon's testnet RPC serves both but at times answers with a compressed body
+  and no `Content-Encoding`.
+- Arc's finality is instant: the loop treats a write to Arc as final once included, and an Arc event is
+  provable in its own block.
+- Gas on gno.land (gno-realms ADR 0005, 21 validators): about 15M per update, about 171M when it reads a changed
+  validator set, about 206M to create the client; packets as for Ethereum.
+- Not supported: misbehaviour monitoring of Arc, and `SubmitArcMisbehaviour`.
+
+The Arc encoders (`src/clients/arc/wire.ts`) are checked byte for byte against the Go relayer's
+(`src/clients/arc/testdata/arc-vectors.json`, from gno-eth-ibc's `relayer/cmd/arc-ts-vectors`).
