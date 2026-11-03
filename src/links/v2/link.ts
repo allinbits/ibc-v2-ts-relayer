@@ -259,17 +259,18 @@ export class Link {
     }
 
     // An additional check for clients where client state contains a chain ID e.g. Tendermint
+    // (or Arc, whose chain id is a number: compared as strings)
     const [clientStateA, clientStateB] = await Promise.all([nodeA.getLatestClientState(clientIdA, nodeB.clientType), nodeB.getLatestClientState(clientIdB, nodeA.clientType)]);
 
     if (isTendermintClientState(clientStateB)) {
-      if (nodeA.chainId !== clientStateB.chainId) {
+      if (String(nodeA.chainId) !== String(clientStateB.chainId)) {
         throw new Error(
           `Chain ID ${nodeA.chainId} for client with ID ${clientIdA} does not match remote chain ID ${clientStateB.chainId}`,
         );
       }
     }
     if (isTendermintClientState(clientStateA)) {
-      if (nodeB.chainId !== clientStateA.chainId) {
+      if (String(nodeB.chainId) !== String(clientStateA.chainId)) {
         throw new Error(
           `Chain ID ${nodeB.chainId} for client with ID ${clientIdB} does not match remote chain ID ${clientStateA.chainId}`,
         );
