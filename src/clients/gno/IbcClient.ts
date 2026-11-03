@@ -75,8 +75,11 @@ import {
 import {
   buildGnoClientState, buildGnoConsensusState, buildTendermintClientState, checkAndParseOp, convertProofsToIcs23, getErrorMessage, heightQueryString, isTrustVerifyError, mergeUint8Arrays, parsePacketsFromBlockResult, parsePacketsFromBlockResultV2, parsePacketsFromTendermintEvents, parsePacketsFromTendermintEventsV2, parseRevisionNumber, revisionNumberFor, subtractBlock, timestampFromDateNanos, toIntHeight, validateIbcIdentifier,
 } from "../../utils/utils.js";
+import type {
+  ArcIbcClient,
+} from "../arc/IbcClient.js";
 import {
-  BaseIbcClient, BaseIbcClientOptions, isEthereum, isGno, isTendermint,
+  BaseIbcClient, BaseIbcClientOptions, isArc, isEthereum, isGno, isTendermint,
 } from "../BaseIbcClient.js";
 import {
   EthereumClientState, EthereumConsensusState, EthereumLightClientHeader,
@@ -85,7 +88,10 @@ import {
   encodePacketMsg, WirePacket,
 } from "../ethereum/wire.js";
 import {
-  createEthereumClientScript, ETH_RELAY_REALM, isEthereumClientId, parseEthereumClientState, parseEthereumConsensusState, registerEthereumCounterpartyScript, RenderedEthereumClient, RenderedEthereumConsensusState,
+  createdClientId, isRouterClientId, parseArcClientState, parseArcConsensusState, RenderedArcClient, RenderedArcConsensusState,
+} from "./arc.js";
+import {
+  createEthereumClientScript, ETH_RELAY_REALM, parseEthereumClientState, parseEthereumConsensusState, registerEthereumCounterpartyScript, RenderedEthereumClient, RenderedEthereumConsensusState,
 } from "./ethereum.js";
 import {
   acknowledgement,
@@ -120,6 +126,15 @@ const GNO_GAS_ETH_UPDATE_CLIENT = 80_000_000;
 const GNO_GAS_ETH_PER_RECV_PACKET = 130_000_000;
 const GNO_GAS_ETH_PER_ACK = 100_000_000;
 const GNO_GAS_ETH_PER_TIMEOUT = 100_000_000;
+// Arc clients (gno-realms ADR 0005, GnoVM gas on testnet data with 21
+// validators): creation, which reads the validator set, about 206M; an
+// update about 15M, or about 171M when it reads a changed set. Packets carry
+// the same storage proofs as Ethereum's.
+const GNO_GAS_ARC_CREATE_CLIENT = 400_000_000;
+const GNO_GAS_ARC_UPDATE_CLIENT = 60_000_000;
+const GNO_GAS_ARC_UPDATE_CLIENT_WITH_SET = 300_000_000;
+/** How many blocks updateArcClient waits for Arc to move past the trusted height. */
+const ARC_UPDATE_WAIT_BLOCKS = 20;
 
 export interface GnoIbcClientTypes {
   header: ibc.lightclients.gno.v1.gno.GnoHeader
@@ -529,6 +544,9 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     if (type === ClientType.Ethereum) {
       return parseEthereumConsensusState(await this.getRenderedEthereumConsensusState(clientId, consensusHeight));
     }
+    if (type === ClientType.Arc) {
+      return parseArcConsensusState(await this.getRenderedArcConsensusState(clientId, consensusHeight));
+    }
     throw new Error(`Unsupported chain type ${type} for getting consensus state.`);
   }
 
@@ -559,9 +577,9 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
   }
 
   // Misbehaviour checks compare Tendermint consensus states; there is
-  // nothing to compare an Ethereum client's against.
+  // nothing to compare an Ethereum or Arc client's against.
   public async getConsensusStatesAfter(clientId: string, type: ClientType, afterRevisionHeight: bigint, limit: number): Promise<ConsensusStateSummary[]> {
-    if (type === ClientType.Ethereum) {
+    if (type === ClientType.Ethereum || type === ClientType.Arc) {
       return [];
     }
     // Pages are sorted by height, so read backwards from the last page until
@@ -619,7 +637,30 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       } = await this.renderCoreRealm<RenderedEthereumClient>(`clients/${validateIbcIdentifier(clientId, "clientId")}`);
       return parseEthereumClientState(clientState);
     }
+    if (type === ClientType.Arc) {
+      const {
+        client_state: clientState,
+      } = await this.renderCoreRealm<RenderedArcClient>(`clients/${validateIbcIdentifier(clientId, "clientId")}`);
+      return parseArcClientState(clientState);
+    }
     throw new Error(`Unsupported chain type ${type} for getting latest client state.`);
+  }
+
+  // The consensus state of an Arc client at a height, or its latest one.
+  private async getRenderedArcConsensusState(clientId: string, consensusHeight?: Height): Promise<RenderedArcConsensusState> {
+    const path = `clients/${validateIbcIdentifier(clientId, "clientId")}`;
+    if (consensusHeight) {
+      return this.renderCoreRealm<RenderedArcConsensusState>(
+        `${path}/consensus_states/${consensusHeight.revisionNumber}/${consensusHeight.revisionHeight}`,
+      );
+    }
+    const {
+      last_consensus_state: latest,
+    } = await this.renderCoreRealm<RenderedArcClient>(path);
+    if (!latest) {
+      throw new Error(`Client ${clientId} has no consensus state at its latest height`);
+    }
+    return latest;
   }
 
   // The consensus state of an Ethereum client at a slot, or its latest one.
@@ -803,6 +844,12 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       const header = await src.buildHeader(trustedHeight, targetHeight);
       attempted = Number(header.signedHeader?.header?.height ?? 0);
       submit = () => this.updateGnoClient(clientId, header);
+    }
+    else if (isArc(src)) {
+      // An update always goes to Arc's latest block: there is no target to
+      // bisect towards, and a changed validator set is read from the
+      // registry's state rather than trusted across.
+      return Number((await this.updateArcClient(clientId, src)).revisionHeight);
     }
     else if (isEthereum(src)) {
       // Sync committee updates have no trust level to bisect over: buildHeader
@@ -1034,6 +1081,58 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     return result;
   }
 
+  /**
+   * Creates an Arc client from a wire creation message
+   * (ArcIbcClient.buildCreation) through ethrelay.CreateArcClient.
+   */
+  public async createArcClient(creation: Uint8Array): Promise<CreateClientResult> {
+    this.logger.verbose("Create Arc client");
+    const result = await this.callEthRelay("create Arc client", GNO_GAS_ARC_CREATE_CLIENT, [
+      {
+        func: "CreateArcClient",
+        args: [toBase64(creation)],
+      },
+    ]);
+    return {
+      events: [],
+      transactionHash: result.transactionHash,
+      height: result.height,
+      clientId: createdClientId(result.data),
+    };
+  }
+
+  /**
+   * Updates the Arc client clientId to Arc's latest block B, through
+   * ethrelay.UpdateArcClient, and returns B's height. The snapshot of B also
+   * proves the router commitments at paths: Arc serves proofs of its latest
+   * state only, so the proofs of a delivery are read with the update, and
+   * src serves them at B afterwards (getPacketProofV2 and the like).
+   */
+  public async updateArcClient(clientId: string, src: ArcIbcClient, paths: readonly Uint8Array[] = []): Promise<Height> {
+    const id = validateIbcIdentifier(clientId, "clientId");
+    const trusted = await this.getRenderedArcConsensusState(id);
+    const trustedHeight = BigInt(trusted.height.revision_height);
+    const registryRoot = fromBase64(trusted.registry_storage_root);
+    let snapshot = await src.latestSnapshot(registryRoot, paths);
+    // A header proves a block past the trusted one, certified by its child.
+    for (let waited = 0; snapshot.number <= trustedHeight; waited++) {
+      if (waited >= ARC_UPDATE_WAIT_BLOCKS) {
+        throw new Error(`Arc's latest block ${snapshot.number} is not past ${id}'s trusted height ${trustedHeight}: retry later`);
+      }
+      await src.waitOneBlock();
+      snapshot = await src.latestSnapshot(registryRoot, paths);
+    }
+    const header = await src.updateHeader(trustedHeight, snapshot);
+    this.logger.verbose(`Update Arc client ${id} from block ${trustedHeight} to ${snapshot.number}${snapshot.setIncluded ? ", reading the validator set" : ""}`);
+    await this.callEthRelay("update Arc client", snapshot.setIncluded ? GNO_GAS_ARC_UPDATE_CLIENT_WITH_SET : GNO_GAS_ARC_UPDATE_CLIENT, [
+      {
+        func: "UpdateArcClient",
+        args: [id, toBase64(header)],
+      },
+    ]);
+    return src.revisionHeight(Number(snapshot.number));
+  }
+
   // Waits until this chain's latest block time reaches unixSeconds.
   private async waitForTime(unixSeconds: bigint): Promise<void> {
     while (BigInt(Math.floor((await this.currentTime()).getTime() / 1000)) < unixSeconds) {
@@ -1045,7 +1144,9 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
   private async callEthRelay(what: string, gasPerCall: number, calls: {
     func: string
     args: string[]
-  }[]): Promise<MsgResult> {
+  }[]): Promise<MsgResult & {
+    data: string
+  }> {
     const caller = await this.sign.getAddress();
     const messages = calls.map(({
       func, args,
@@ -1075,15 +1176,17 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     if (result.deliver_tx.ResponseBase.Error) {
       throw new Error(`Failed to ${what}: ${result.deliver_tx.ResponseBase.Error.value ?? result.deliver_tx.ResponseBase.Log}`);
     }
+    const data = result.deliver_tx.ResponseBase.Data;
     return {
       events: [],
       transactionHash: Buffer.from(fromBase64(result.hash)).toString("hex").toUpperCase(),
       height: Number(result.height),
+      data: data ? Buffer.from(fromBase64(data)).toString("utf-8") : "",
     };
   }
 
-  // Packets on an Ethereum client go to ethrelay with their storage proofs,
-  // which an Ethereum chain hands out wire-encoded.
+  // Packets on an Ethereum or Arc client go to ethrelay with their storage
+  // proofs, which those chains hand out wire-encoded.
   private async relayEthPackets(
     what: string,
     func: "RecvPacket" | "Acknowledgement" | "Timeout",
@@ -1226,7 +1329,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     if (packets.length === 0) {
       throw new Error("Must submit at least 1 packet");
     }
-    if (isEthereumClientId(packets[0].destinationClient)) {
+    if (isRouterClientId(packets[0].destinationClient)) {
       return this.relayEthPackets("receive packets", "RecvPacket", GNO_GAS_ETH_PER_RECV_PACKET, packets, proofCommitments, proofHeight);
     }
     const messages = [];
@@ -1340,8 +1443,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     if (acks.length === 0) {
       throw new Error("Must submit at least 1 ack");
     }
-    if (isEthereumClientId(acks[0].originalPacket.sourceClient)) {
-      // An Ethereum chain hands out the app acknowledgement itself.
+    if (isRouterClientId(acks[0].originalPacket.sourceClient)) {
+      // An Ethereum or Arc chain hands out the app acknowledgement itself.
       return this.relayEthPackets("acknowledge packets", "Acknowledgement", GNO_GAS_ETH_PER_ACK,
         acks.map(a => a.originalPacket), proofAckeds, proofHeight, acks.map(a => a.acknowledgement));
     }
@@ -1458,7 +1561,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     if (packets.length === 0) {
       throw new Error("Must submit at least 1 packet");
     }
-    if (isEthereumClientId(packets[0].sourceClient)) {
+    if (isRouterClientId(packets[0].sourceClient)) {
       return this.relayEthPackets("timeout packets", "Timeout", GNO_GAS_ETH_PER_TIMEOUT, packets, proofsUnreceived, proofHeight);
     }
     const messages = [];
@@ -1578,7 +1681,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       `Register Counterparty : ${counterpartyClientId} => ${clientId}`,
     );
 
-    const rundotgno = isEthereumClientId(clientId)
+    const rundotgno = isRouterClientId(clientId)
       ? registerEthereumCounterpartyScript(validateIbcIdentifier(clientId.trim(), "clientId"), validateIbcIdentifier(counterpartyClientId.trim(), "counterpartyClientId"))
       : registerCounterParty({
         clientId: validateIbcIdentifier(clientId.trim(), "clientId"),

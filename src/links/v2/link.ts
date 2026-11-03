@@ -10,7 +10,13 @@ import {
 import * as winston from "winston";
 
 import {
-  BaseIbcClient, isEthereum, isGno, isGnoClientState, isGnoConsensusState, isTendermint, isTendermintClientState, isTendermintConsensusState,
+  arcPaths,
+} from "../../clients/arc/IbcClient.js";
+import {
+  isArcClientState, isArcConsensusState,
+} from "../../clients/arc/types.js";
+import {
+  BaseIbcClient, isArc, isEthereum, isGno, isGnoClientState, isGnoConsensusState, isTendermint, isTendermintClientState, isTendermintConsensusState,
 } from "../../clients/BaseIbcClient.js";
 import type {
   EthereumIbcClient,
@@ -208,10 +214,10 @@ export class Link {
     // The ICS26 router keys its commitments by the ICS24 path itself: its
     // prefix is a single empty element, which hosts of an Ethereum client
     // register from the client's type.
-    if (isEthereum(nodeA)) {
+    if (isEthereum(nodeA) || isArc(nodeA)) {
       merklePrefixA = Buffer.from("", "utf-8");
     }
-    if (isEthereum(nodeB)) {
+    if (isEthereum(nodeB) || isArc(nodeB)) {
       merklePrefixB = Buffer.from("", "utf-8");
     }
     await nodeB.registerCounterParty(clientIdB, clientIdA, merklePrefixA, merklePathPrefixA);
@@ -345,14 +351,14 @@ export class Link {
       src.client.clientType,
     );
 
-    if (!isTendermintConsensusState(knownHeader) && !isGnoConsensusState(knownHeader) && !isEthereumConsensusState(knownHeader)) {
+    if (!isTendermintConsensusState(knownHeader) && !isGnoConsensusState(knownHeader) && !isEthereumConsensusState(knownHeader) && !isArcConsensusState(knownHeader)) {
       throw new Error(
-        `Expected a Tendermint, Gno or Ethereum consensus state, got ${knownHeader}`,
+        `Expected a Tendermint, Gno, Ethereum or Arc consensus state, got ${knownHeader}`,
       );
     }
-    if (!isTendermint(src.client) && !isGno(src.client) && !isEthereum(src.client)) {
+    if (!isTendermint(src.client) && !isGno(src.client) && !isArc(src.client) && !isEthereum(src.client)) {
       throw new Error(
-        `updateClientIfStale only supported for Tendermint/Gno/Ethereum clients, got ${src.client.clientType}`,
+        `updateClientIfStale only supported for Tendermint/Gno/Ethereum/Arc clients, got ${src.client.clientType}`,
       );
     }
 
@@ -363,7 +369,7 @@ export class Link {
     else if (isGnoConsensusState(knownHeader)) {
       knownSeconds = Number(knownHeader.timestamp?.seconds);
     }
-    else if (isEthereumConsensusState(knownHeader)) {
+    else if (isEthereumConsensusState(knownHeader) || isArcConsensusState(knownHeader)) {
       knownSeconds = Number(knownHeader.timestamp.seconds);
     }
     else {
@@ -380,7 +386,7 @@ export class Link {
           return null;
         }
       }
-      else if (isGno(src.client) || isEthereum(src.client)) {
+      else if (isGno(src.client) || isArc(src.client) || isEthereum(src.client)) {
         const currentHeader = await src.client.latestHeader();
         const curSeconds = Number(currentHeader.time.seconds);
         if (curSeconds - knownSeconds < maxAge) {
@@ -413,16 +419,16 @@ export class Link {
     } = this.getEnds(source);
     // The following checks are for Termendmint clients.
     // TODO: Add support for other client types
-    if (!isTendermint(src.client) && !isGno(src.client) && !isEthereum(src.client)) {
+    if (!isTendermint(src.client) && !isGno(src.client) && !isArc(src.client) && !isEthereum(src.client)) {
       throw new Error(
-        `updateClientToHeight only supported for Tendermint/Gno/Ethereum clients, got ${src.client.clientType}`,
+        `updateClientToHeight only supported for Tendermint/Gno/Ethereum/Arc clients, got ${src.client.clientType}`,
       );
     }
     const clientState = await dest.client.getLatestClientState(dest.clientID, src.client.clientType);
 
-    if (!isTendermintClientState(clientState) && !isGnoClientState(clientState) && !isEthereumClientState(clientState)) {
+    if (!isTendermintClientState(clientState) && !isGnoClientState(clientState) && !isEthereumClientState(clientState) && !isArcClientState(clientState)) {
       throw new Error(
-        `Expected a Tendermint, Gno or Ethereum client state, got ${clientState}`,
+        `Expected a Tendermint, Gno, Ethereum or Arc client state, got ${clientState}`,
       );
     }
     // TODO: revisit where revision number comes from - this must be the number from the source chain
@@ -442,6 +448,28 @@ export class Link {
       throw new Error(
         `client on ${this.otherChain(source)} updated to height ${height.revisionHeight}, below the needed ${minHeight}`,
       );
+    }
+    return height;
+  }
+
+  /**
+   * Updates the destination's client of an Arc source to Arc's latest block,
+   * whose snapshot also proves the router commitments at paths, and returns
+   * its height, at or past minHeight. Arc serves proofs of its latest state
+   * only: the proofs a delivery sends must be read with the update, and the
+   * source serves them at the returned height afterwards.
+   */
+  private async updateArcClientWithProofs(source: Side, paths: readonly Uint8Array[], minHeight: number): Promise<Height> {
+    const {
+      src, dest,
+    } = this.getEnds(source);
+    if (!isArc(src.client) || !isGno(dest.client)) {
+      throw new Error(`Arc light clients are hosted on gno.land only, not on ${this.otherChain(source)} (${dest.client.clientType})`);
+    }
+    const height = await dest.client.updateArcClient(dest.clientID, src.client, paths);
+    // The proof RPC can trail the node the events were read from.
+    if (Number(height.revisionHeight) < minHeight) {
+      throw new Error(`client on ${this.otherChain(source)} updated to Arc block ${height.revisionHeight}, below the needed ${minHeight}: retry later`);
     }
     return height;
   }
@@ -602,6 +630,9 @@ export class Link {
    */
   private async proofOffset(side: Side, height: number): Promise<number> {
     const client = this.getEnds(side).src.client;
+    if (isArc(client)) {
+      return client.eventProofOffset(height);
+    }
     return isEthereum(client) ? client.eventProofOffset(height) : 1;
   }
 
@@ -646,7 +677,7 @@ export class Link {
         time: secondsFromDateNanos(header.time),
       };
     }
-    if (isGno(client) || isEthereum(client)) {
+    if (isGno(client) || isArc(client) || isEthereum(client)) {
       const header = await client.latestHeader();
       return {
         height: Number(header.height),
@@ -654,7 +685,7 @@ export class Link {
       };
     }
     throw new Error(
-      `relaying only supported for Tendermint/Gno/Ethereum clients, got ${client.clientType}`,
+      `relaying only supported for Tendermint/Gno/Ethereum/Arc clients, got ${client.clientType}`,
     );
   }
 
@@ -940,13 +971,15 @@ export class Link {
       src, dest,
     } = this.getEnds(source);
 
-    // check if we need to update client at all
-    const neededHeight = await this.provingHeight(source, packets.map(x => x.height));
-    const headerHeight = await this.updateClientToHeight(source, neededHeight);
-
     const submit = packets.map(({
       packet,
     }) => packet);
+    // check if we need to update client at all
+    const neededHeight = await this.provingHeight(source, packets.map(x => x.height));
+    const headerHeight = isArc(src.client)
+      ? await this.updateArcClientWithProofs(source, arcPaths.packets(submit), neededHeight)
+      : await this.updateClientToHeight(source, neededHeight);
+
     const proofs = await Promise.all(
       submit.map(packet => src.client.getPacketProofV2(packet, headerHeight)),
     );
@@ -987,7 +1020,9 @@ export class Link {
 
     // check if we need to update client at all
     const neededHeight = await this.provingHeight(source, acks.map(x => x.height));
-    const headerHeight = await this.updateClientToHeight(source, neededHeight);
+    const headerHeight = isArc(src.client)
+      ? await this.updateArcClientWithProofs(source, arcPaths.acks(acks.map(ack => ack.originalPacket)), neededHeight)
+      : await this.updateClientToHeight(source, neededHeight);
 
     const proofs = await Promise.all(
       acks.map(ack => src.client.getAckProofV2(ack.originalPacket, headerHeight)),
@@ -1024,7 +1059,15 @@ export class Link {
     const destSide = otherSide(source);
 
     let headerHeight: Height;
-    if (minProofHeight === undefined) {
+    if (isArc(dest.client)) {
+      // Arc proves its latest state only: the receipts' proofs come with
+      // the update, from a snapshot at or past the header the packets timed
+      // out at.
+      headerHeight = await this.updateArcClientWithProofs(destSide, arcPaths.receipts(packets.map(({
+        packet,
+      }) => packet)), minProofHeight ?? 0);
+    }
+    else if (minProofHeight === undefined) {
       // We need a header that is after the timeout, not after the packet was committed
       // This can get complex with timeout timestamps. Let's just update to latest
       await dest.client.waitOneBlock();
@@ -1158,6 +1201,7 @@ function getEndpoint(
     case ClientType.Gno:
       return new TendermintEndpoint(client as GnoIbcClient, clientId, connectionId);
     case ClientType.Ethereum:
+    case ClientType.Arc:
       return new TendermintEndpoint(client as EthereumIbcClient, clientId, connectionId);
     default:
       throw new Error(`Unsupported client type: ${client.clientType}`);
@@ -1195,7 +1239,20 @@ async function createClients(
     clientIdB = clientId;
   }
 
-  if (isEthereum(nodeA)) {
+  if (isArc(nodeA)) {
+    if (!isGno(nodeB)) {
+      throw new Error(`Arc light clients are hosted on gno.land only, not on ${nodeB.chainId}`);
+    }
+    const {
+      message,
+    } = await nodeA.buildCreation(trustPeriodA);
+    const {
+      clientId,
+    } = await nodeB.createArcClient(message);
+    nodeB.logger.info(`Created client for nodeB: ${clientId}`);
+    clientIdB = clientId;
+  }
+  else if (isEthereum(nodeA)) {
     const args = await nodeA.buildCreateClientArgs(trustPeriodA);
     const {
       clientId,
@@ -1229,7 +1286,20 @@ async function createClients(
     clientIdA = clientId;
   }
 
-  if (isEthereum(nodeB)) {
+  if (isArc(nodeB)) {
+    if (!isGno(nodeA)) {
+      throw new Error(`Arc light clients are hosted on gno.land only, not on ${nodeA.chainId}`);
+    }
+    const {
+      message,
+    } = await nodeB.buildCreation(trustPeriodB);
+    const {
+      clientId,
+    } = await nodeA.createArcClient(message);
+    nodeA.logger.info(`Created client for nodeA: ${clientId}`);
+    clientIdA = clientId;
+  }
+  else if (isEthereum(nodeB)) {
     const args2 = await nodeB.buildCreateClientArgs(trustPeriodB);
     const {
       clientId,

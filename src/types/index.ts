@@ -27,6 +27,9 @@ import {
 } from "@gnolang/gno-types";
 
 import type {
+  ArcClientState, ArcConsensusState,
+} from "../clients/arc/types.js";
+import type {
   EthereumClientState, EthereumConsensusState,
 } from "../clients/ethereum/types.js";
 
@@ -34,9 +37,14 @@ export enum ChainType {
   Cosmos = "cosmos",
   Ethereum = "ethereum",
   Gno = "gno",
+  Arc = "arc",
 }
-export type AnyClientState = TendermintClientState | ibc.lightclients.gno.v1.gno.ClientState | EthereumClientState;
-export type AnyConsensusState = TendermintConsensusState | ibc.lightclients.gno.v1.gno.ConsensusState | EthereumConsensusState;
+
+/** Chains whose gas is priced by the chain itself (EIP-1559), with no stored chain fees. */
+export const isEvmChainType = (t: ChainType): boolean => t === ChainType.Ethereum || t === ChainType.Arc;
+
+export type AnyClientState = TendermintClientState | ibc.lightclients.gno.v1.gno.ClientState | EthereumClientState | ArcClientState;
+export type AnyConsensusState = TendermintConsensusState | ibc.lightclients.gno.v1.gno.ConsensusState | EthereumConsensusState | ArcConsensusState;
 export interface RelayPaths {
   id: number
   chainIdA: string
@@ -249,6 +257,7 @@ export enum ClientType {
   Tendermint = "tendermint",
   Gno = "gno",
   Ethereum = "ethereum",
+  Arc = "arc",
 }
 export interface PacketWithMetadata {
   packet: Packet

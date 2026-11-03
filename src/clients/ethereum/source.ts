@@ -371,6 +371,82 @@ function toPacketV2(p: AbiPacket): PacketV2 {
   });
 }
 
+/** A packet the router sent, and the block it was sent in. */
+export interface SentPacketLog {
+  packet: PacketV2
+  blockNumber: bigint
+}
+
+/** An acknowledgement the router wrote, and the block it was written in. */
+export interface WrittenAckLog {
+  acknowledgement: Uint8Array
+  originalPacket: PacketV2
+  blockNumber: bigint
+  txHash: string
+}
+
+/**
+ * The packets the router sent from clientID in blocks [fromBlock, toBlock]
+ * (any EVM chain running the router, read through c's node).
+ */
+export async function sentPacketLogs(c: EthereumIbcClient, clientID: string, fromBlock: bigint, toBlock: bigint): Promise<SentPacketLog[]> {
+  if (toBlock < fromBlock) {
+    return [];
+  }
+  const logs = await getLogsChunked(
+    (from, to) => c.publicClient.getContractEvents({
+      address: c.config.router,
+      abi: routerSourceAbi,
+      eventName: "SendPacket",
+      args: {
+        clientId: clientID,
+      },
+      fromBlock: from,
+      toBlock: to,
+    }),
+    fromBlock,
+    toBlock,
+  );
+  return logs.map(log => ({
+    packet: toPacketV2(log.args.packet as AbiPacket),
+    blockNumber: log.blockNumber,
+  }));
+}
+
+/** The acknowledgements the router wrote for clientID in blocks [fromBlock, toBlock]. */
+export async function writtenAckLogs(c: EthereumIbcClient, clientID: string, fromBlock: bigint, toBlock: bigint): Promise<WrittenAckLog[]> {
+  if (toBlock < fromBlock) {
+    return [];
+  }
+  const logs = await getLogsChunked(
+    (from, to) => c.publicClient.getContractEvents({
+      address: c.config.router,
+      abi: routerSourceAbi,
+      eventName: "WriteAcknowledgement",
+      args: {
+        clientId: clientID,
+      },
+      fromBlock: from,
+      toBlock: to,
+    }),
+    fromBlock,
+    toBlock,
+  );
+  return logs.map((log) => {
+    const acks = log.args.acknowledgements as readonly Hex[];
+    if (acks.length !== 1) {
+      throw new Error(`packet ${log.args.sequence}: ${acks.length} acknowledgements, want 1`);
+    }
+    return {
+      // The app acknowledgement as the router stores it (no wrapper).
+      acknowledgement: hexToBytes(acks[0]),
+      originalPacket: toPacketV2(log.args.packet as AbiPacket),
+      blockNumber: log.blockNumber,
+      txHash: log.transactionHash.slice(2).toUpperCase(),
+    };
+  });
+}
+
 export async function querySentPacketsV2(
   c: EthereumIbcClient,
   clientID: string,
@@ -379,25 +455,9 @@ export async function querySentPacketsV2(
 ): Promise<PacketV2WithMetadata[]> {
   const p = await chainParams(c);
   const range = await blockRange(c, minHeight, maxHeight);
-  if (range.toBlock < range.fromBlock) {
-    return [];
-  }
-  const logs = await getLogsChunked(
-    (fromBlock, toBlock) => c.publicClient.getContractEvents({
-      address: c.config.router,
-      abi: routerSourceAbi,
-      eventName: "SendPacket",
-      args: {
-        clientId: clientID,
-      },
-      fromBlock,
-      toBlock,
-    }),
-    range.fromBlock,
-    range.toBlock,
-  );
+  const logs = await sentPacketLogs(c, clientID, range.fromBlock, range.toBlock);
   return Promise.all(logs.map(async log => ({
-    packet: toPacketV2(log.args.packet as AbiPacket),
+    packet: log.packet,
     height: Number(slotAt(p, await range.timestamps.of(log.blockNumber))),
   })));
 }
@@ -410,37 +470,14 @@ export async function queryWrittenAcksV2(
 ): Promise<AckV2WithMetadata[]> {
   const p = await chainParams(c);
   const range = await blockRange(c, minHeight, maxHeight);
-  if (range.toBlock < range.fromBlock) {
-    return [];
-  }
-  const logs = await getLogsChunked(
-    (fromBlock, toBlock) => c.publicClient.getContractEvents({
-      address: c.config.router,
-      abi: routerSourceAbi,
-      eventName: "WriteAcknowledgement",
-      args: {
-        clientId: clientID,
-      },
-      fromBlock,
-      toBlock,
-    }),
-    range.fromBlock,
-    range.toBlock,
-  );
-  return Promise.all(logs.map(async (log) => {
-    const acks = log.args.acknowledgements as readonly Hex[];
-    if (acks.length !== 1) {
-      throw new Error(`packet ${log.args.sequence}: ${acks.length} acknowledgements, want 1`);
-    }
-    return {
-      // The app acknowledgement as the router stores it (no wrapper).
-      acknowledgement: hexToBytes(acks[0]),
-      originalPacket: toPacketV2(log.args.packet as AbiPacket),
-      height: Number(slotAt(p, await range.timestamps.of(log.blockNumber))),
-      txHash: log.transactionHash.slice(2).toUpperCase(),
-      txEvents: [],
-    };
-  }));
+  const logs = await writtenAckLogs(c, clientID, range.fromBlock, range.toBlock);
+  return Promise.all(logs.map(async log => ({
+    acknowledgement: log.acknowledgement,
+    originalPacket: log.originalPacket,
+    height: Number(slotAt(p, await range.timestamps.of(log.blockNumber))),
+    txHash: log.txHash,
+    txEvents: [],
+  })));
 }
 
 /**
