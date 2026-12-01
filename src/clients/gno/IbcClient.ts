@@ -15,9 +15,6 @@ import {
   Height,
 } from "@atomone/atomone-types/ibc/core/client/v1/client.js";
 import {
-  MerkleProof,
-} from "@atomone/atomone-types/ibc/core/commitment/v1/commitment.js";
-import {
   QueryConnectionResponse,
 } from "@atomone/atomone-types/ibc/core/connection/v1/query.js";
 import {
@@ -94,18 +91,20 @@ import {
 import {
   parseRenderPage, RENDER_PAGE_LIMIT, renderedCommitment, renderedConsensusState, renderedSequences, RenderList, RenderPage,
 } from "./render.js";
-import {
-  ProofHelper,
-} from "./templates/ProofHelper.js";
 
 export type GnoIbcClientOptions = CreateWalletOptions & BaseIbcClientOptions & {
   gasPrice: GasPrice
   gasAdjustment?: number
+  /** Max storage deposit (ugnot) a transaction may lock, see GNO_DEFAULT_MAX_DEPOSIT */
+  maxDeposit?: number
 };
 
-/** Default deposit amount for Gno MsgRun transactions (in ugnot) */
-const GNO_DEFAULT_DEPOSIT = 3000000;
-/** Maximum page size of the IBC core realm's paginated render views */
+/**
+ * Default max storage deposit for Gno transactions (in ugnot). It is a cap: the
+ * chain locks only what the transaction stores. Receiving the first packet of
+ * a new token already stores about 2,890,000ugnot worth of data.
+ */
+export const GNO_DEFAULT_MAX_DEPOSIT = 20_000_000;
 
 const GNO_GAS_CREATE_CLIENT = 100_000_000;
 const GNO_GAS_UPDATE_CLIENT = 200_000_000;
@@ -157,6 +156,7 @@ interface GnoGraphQLResponse {
 export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
   public readonly gasPrice: GasPrice;
   public readonly gasAdjustment: number;
+  public readonly maxDeposit: number;
   public readonly sign: GnoWallet;
   public readonly tm: Tm2Client;
   public readonly graphClient: GraphQLClient;
@@ -199,6 +199,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     this.addressPrefix = options.addressPrefix;
     this.gasPrice = options.gasPrice;
     this.gasAdjustment = options.gasAdjustment ?? 1.4;
+    this.maxDeposit = options.maxDeposit ?? GNO_DEFAULT_MAX_DEPOSIT;
   }
 
   public revisionHeight(height: number): Height {
@@ -864,7 +865,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       path: "",
     });
 
-    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT),
+    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", this.maxDeposit),
       {
         gas_wanted: BigInt(Math.floor(GNO_GAS_CREATE_CLIENT * this.gasAdjustment)),
         gas_fee: Math.floor(GNO_GAS_CREATE_CLIENT * this.gasAdjustment * 4 / 100) + "ugnot",
@@ -957,7 +958,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       name: "main",
       path: "",
     });
-    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT),
+    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", this.maxDeposit),
       {
         gas_wanted: BigInt(Math.floor(GNO_GAS_UPDATE_CLIENT * this.gasAdjustment)),
         gas_fee: Math.floor(GNO_GAS_UPDATE_CLIENT * this.gasAdjustment * 4 / 100) + "ugnot",
@@ -995,7 +996,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       name: "main",
       path: "",
     });
-    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT),
+    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", this.maxDeposit),
       {
         gas_wanted: BigInt(Math.floor(GNO_GAS_CREATE_CLIENT * this.gasAdjustment)),
         gas_fee: Math.floor(GNO_GAS_CREATE_CLIENT * this.gasAdjustment * 4 / 100) + "ugnot",
@@ -1054,7 +1055,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       value: MsgCall.encode({
         caller,
         send: fundsToCoins(new Map()),
-        max_deposit: fundsToCoins((new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT)),
+        max_deposit: fundsToCoins((new Map()).set("ugnot", this.maxDeposit)),
         pkg_path: ETH_RELAY_REALM,
         func,
         args,
@@ -1231,7 +1232,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     }
     const messages = [];
     const amount: string = fundsToCoins(new Map());
-    const maxDepositAmount: string = fundsToCoins((new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT));
+    const maxDepositAmount: string = fundsToCoins((new Map()).set("ugnot", this.maxDeposit));
     const caller: string = await this.sign.getAddress();
     for (let i = 0; i < packets.length; i++) {
       const packet = packets[i];
@@ -1239,7 +1240,6 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         `Sending packet #${packet.sequence} from ${this.chainId}:${packet.sourceClient}`,
         (packet.payloads),
       );
-      const ics23 = MerkleProof.decode(proofCommitments[i]);
       const rundotgno = recvPacket({
         sequence: packet.sequence.toString(),
         sourceClient: validateIbcIdentifier(packet.sourceClient, "sourceClient"),
@@ -1252,7 +1252,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
           version: validateIbcIdentifier(p.version, "version"),
           value: toHex(p.value),
         })),
-        commitmentProof: ProofHelper(ics23),
+        commitmentProof: toHex(proofCommitments[i]),
         proofRevision: proofHeight?.revisionNumber.toString() ?? "0",
         proofHeight: proofHeight?.revisionHeight.toString() ?? "0",
       });
@@ -1271,6 +1271,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         send: amount,
         package: memPackage,
         max_deposit: maxDepositAmount,
+        // The relay scripts move no coins out of the relayer's account
+        max_send: "",
       };
       messages.push(
         {
@@ -1347,10 +1349,9 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     }
     const messages = [];
     const amount: string = fundsToCoins(new Map());
-    const maxDepositAmount: string = fundsToCoins((new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT));
+    const maxDepositAmount: string = fundsToCoins((new Map()).set("ugnot", this.maxDeposit));
     const caller: string = await this.sign.getAddress();
     for (let i = 0; i < acks.length; i++) {
-      const ics23 = MerkleProof.decode(proofAckeds[i]);
       const rundotgno = acknowledgement({
         sequence: acks[i].originalPacket.sequence.toString(),
         sourceClient: validateIbcIdentifier(acks[i].originalPacket.sourceClient, "sourceClient"),
@@ -1364,7 +1365,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
           value: toHex(p.value),
         })),
         appAcknowledgement: toHex(acks[i].acknowledgement).length >= 4 ? toHex(acks[i].acknowledgement).substring(4) : toHex(acks[i].acknowledgement),
-        commitmentProof: ProofHelper(ics23),
+        commitmentProof: toHex(proofAckeds[i]),
         proofRevision: proofHeight?.revisionNumber.toString() ?? "0",
         proofHeight: proofHeight?.revisionHeight.toString() ?? "0",
       });
@@ -1383,6 +1384,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         send: amount,
         package: memPackage,
         max_deposit: maxDepositAmount,
+        // The relay scripts move no coins out of the relayer's account
+        max_send: "",
       };
       messages.push(
         {
@@ -1463,10 +1466,9 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     }
     const messages = [];
     const amount: string = fundsToCoins(new Map());
-    const maxDepositAmount: string = fundsToCoins((new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT));
+    const maxDepositAmount: string = fundsToCoins((new Map()).set("ugnot", this.maxDeposit));
     const caller: string = await this.sign.getAddress();
     for (let i = 0; i < packets.length; i++) {
-      const ics23 = MerkleProof.decode(proofsUnreceived[i]);
       const rundotgno = timeout({
         sequence: packets[i].sequence.toString(),
         sourceClient: validateIbcIdentifier(packets[i].sourceClient, "sourceClient"),
@@ -1479,7 +1481,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
           version: validateIbcIdentifier(p.version, "version"),
           value: toHex(p.value),
         })),
-        commitmentProof: ProofHelper(ics23),
+        commitmentProof: toHex(proofsUnreceived[i]),
         proofRevision: proofHeight?.revisionNumber.toString() ?? "0",
         proofHeight: proofHeight?.revisionHeight.toString() ?? "0",
       });
@@ -1498,6 +1500,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         send: amount,
         package: memPackage,
         max_deposit: maxDepositAmount,
+        // The relay scripts move no coins out of the relayer's account
+        max_send: "",
       };
       messages.push(
         {
@@ -1596,7 +1600,7 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
       path: "",
     });
 
-    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", GNO_DEFAULT_DEPOSIT),
+    const result = await this.sign.executePackage(memPackage, TransactionEndpoint.BROADCAST_TX_COMMIT, new Map(), (new Map()).set("ugnot", this.maxDeposit),
       {
         gas_wanted: BigInt(Math.floor(GNO_GAS_REGISTER_COUNTERPARTY * this.gasAdjustment)),
         gas_fee: Math.floor(GNO_GAS_REGISTER_COUNTERPARTY * this.gasAdjustment * 4 / 100) + "ugnot",
