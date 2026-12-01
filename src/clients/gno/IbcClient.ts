@@ -1074,6 +1074,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         send: amount,
         package: memPackage,
         max_deposit: maxDepositAmount,
+        // The relay scripts move no coins out of the relayer's account
+        max_send: "",
       };
       messages.push(
         {
@@ -1180,6 +1182,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         send: amount,
         package: memPackage,
         max_deposit: maxDepositAmount,
+        // The relay scripts move no coins out of the relayer's account
+        max_send: "",
       };
       messages.push(
         {
@@ -1291,6 +1295,8 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
         send: amount,
         package: memPackage,
         max_deposit: maxDepositAmount,
+        // The relay scripts move no coins out of the relayer's account
+        max_send: "",
       };
       messages.push(
         {
