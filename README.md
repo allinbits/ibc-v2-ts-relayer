@@ -127,6 +127,27 @@ natives). Heights of an Ethereum client are finalized beacon slots.
   once gno's block time has reached its signature slot.
 - Storage proofs are taken with `eth_getProof` at finalized blocks, 64 to 96 blocks behind head. Most public
   RPCs refuse that; set the chain's proof RPC (`-p`) to one that serves it, such as an archive node.
+- The relay loop reads the router's packet and acknowledgement events up to the finalized slot, each round
+  scanning from the bound the last one reached, so a packet is relayed in the round its slot is final (two
+  to three epochs after its block) and the loop never stands waiting for finality. From Gloas on (Sepolia is
+  past it, from epoch 353024), a beacon block commits only to the previous execution payload, so an event
+  needs a finalized slot past its own and the scan stops one slot short of the finalized one; on a chain
+  before Gloas a finalized slot's proof covers its own block's events, and the scan reaches it.
+- Writes to Ethereum (receives, acknowledgements, timeouts) return after one confirmation. Until the change
+  they make is in the router's finalized state, the loop's floor stays below the event they answer, so that
+  after a reorg drops one, a later round, after a restart too, sends it again.
+- A packet sent to Ethereum is timed out once its timeout has passed at the finalized slot, where the proof of
+  non-receipt is taken, not at the head: gno's Ethereum client verifies the proof against the timestamp it
+  stores for the finalized slot, that of the execution block the slot commits to, which from Gloas on is a
+  slot or more before the slot's own time. Past its timeout at the head but not yet at the finalized slot,
+  the packet waits, and is neither delivered nor timed out until finality reaches it.
 
 Gas on gno.land: about 40M per update (50M when it crosses a period), 94M to receive a packet, 63M per
 acknowledgement.
+
+Amounts on gno.land are 256-bit since gno-realms ADR 0005: the transfer realm takes `uint256` amounts
+(`transfer.Transfer(client, receiver, denom, amount, timeout, memo)` with the amount in decimal digits) and
+renders every amount, voucher balances included, as a decimal JSON string, never a JSON number. Vouchers are
+`gno.land/p/nt/grc20/v1` tokens registered in `gno.land/r/nt/grc20reg/v1`, with the decimals governance set for
+their denom. The relayer itself never parses an amount: packets travel as bytes; the e2e suite reads the renders
+as strings.

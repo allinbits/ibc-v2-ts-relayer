@@ -134,6 +134,10 @@ export interface TendermintIbcClientTypes {
   clientState: TendermintClientState
   lightClientHeader: TendermintHeader
 }
+
+/** How many of a node's latest blocks scanHorizon looks for in its event index. */
+const INDEX_WINDOW = 1000;
+
 export class TendermintIbcClient extends BaseIbcClient<TendermintIbcClientTypes> {
   public readonly gasPrice: GasPrice;
   public readonly gasAdjustment: number;
@@ -260,19 +264,61 @@ export class TendermintIbcClient extends BaseIbcClient<TendermintIbcClientTypes>
     return this.revisionHeight(block);
   }
 
-  public async waitOneBlock(): Promise<void> {
-    // ensure this works
-    const start = await this.currentHeight();
-    let end: number;
-    do {
-      await sleep(this.estimatedBlockTime);
-      end = await this.currentHeight();
-    } while (end === start);
+  /**
+   * Waits until the chain's height moves, polling every estimated block time.
+   * With a deadline (epoch milliseconds) it returns once that passes too: a
+   * halted chain otherwise holds the caller forever.
+   */
+  public async waitOneBlock(deadline?: number): Promise<void> {
     // TODO: this works but only for websocket connections, is there some code that falls back to polling in cosmjs?
     // await firstEvent(this.tm.subscribeNewBlockHeader());
+    const start = await this.currentHeight();
+    for (;;) {
+      const wait = deadline === undefined ? this.estimatedBlockTime : Math.min(this.estimatedBlockTime, deadline - Date.now());
+      if (wait <= 0) {
+        return;
+      }
+      await sleep(wait);
+      if (await this.currentHeight() !== start) {
+        return;
+      }
+    }
   }
 
   // we may have to wait a bit before a tx returns and making queries on the event log
+  /** The lowest block the node serves, below which it has pruned. */
+  public async earliestAvailableHeight(): Promise<number | undefined> {
+    return (await this.tm.status()).syncInfo.earliestBlockHeight;
+  }
+
+  /**
+   * The highest height the node's event index is complete through. Packets
+   * and acks are read with tx_search and block_search, from an index the
+   * node's IndexerService fills after each commit, asynchronously: the
+   * node's height says nothing of it. The service takes the blocks one at a
+   * time, in order, and indexes a block's events before its transactions
+   * (CometBFT state/txindex/indexer_service.go), so the latest block
+   * block_search finds, H, means the transactions of every block through
+   * H - 1 and the block events through H are indexed: H - 1. Throws when
+   * none of the latest INDEX_WINDOW blocks is indexed, as the round must
+   * then not move its floors.
+   */
+  public async scanHorizon(): Promise<number> {
+    const height = await this.currentHeight();
+    const from = Math.max(1, height - INDEX_WINDOW);
+    const search = await this.tm.blockSearch({
+      query: `block.height >= ${from}`,
+      order_by: "desc",
+      page: 1,
+      per_page: 1,
+    });
+    const indexed = search.blocks[0]?.block.header.height;
+    if (indexed === undefined) {
+      throw new Error(`${this.chainId}'s event index has none of the blocks from ${from} to ${height}: its indexer lags or is off; retry later`);
+    }
+    return indexed - 1;
+  }
+
   public async waitForIndexer(): Promise<void> {
     await sleep(this.estimatedIndexerTime);
   }
@@ -2206,11 +2252,11 @@ export class TendermintIbcClient extends BaseIbcClient<TendermintIbcClientTypes>
     return res.sequences.map(seq => Number(seq));
   }
 
-  public async queryUnreceivedPacketsV2(clientId: string, sequences: readonly number[]) {
+  public async queryUnreceivedPacketsV2(clientId: string, sequences: readonly bigint[]): Promise<bigint[]> {
     const res = await this.query.ibc.channelV2.unreceivedPackets(
       clientId, sequences,
     );
-    return res.sequences.map(seq => Number(seq));
+    return res.sequences;
   }
 
   public async queryCommitments(portId: string, channelId: string, sequence: bigint): Promise<Uint8Array> {
@@ -2222,7 +2268,7 @@ export class TendermintIbcClient extends BaseIbcClient<TendermintIbcClientTypes>
 
   public async queryCommitmentsV2(clientId: string, sequence: bigint): Promise<Uint8Array> {
     const res = await this.query.ibc.channelV2.packetCommitment(
-      clientId, Number(sequence),
+      clientId, sequence,
     );
     return res.commitment;
   }
@@ -2234,11 +2280,11 @@ export class TendermintIbcClient extends BaseIbcClient<TendermintIbcClientTypes>
     return res.sequences.map(seq => Number(seq));
   }
 
-  public async queryUnreceivedAcksV2(clientId: string, sequences: readonly number[]) {
+  public async queryUnreceivedAcksV2(clientId: string, sequences: readonly bigint[]): Promise<bigint[]> {
     const res = await this.query.ibc.channelV2.unreceivedAcks(
       clientId, sequences,
     );
-    return res.sequences.map(seq => Number(seq));
+    return res.sequences;
   }
 
   public async buildCreateClientArgs(trustPeriodSec?: number | null): Promise<{

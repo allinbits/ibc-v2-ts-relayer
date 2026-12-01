@@ -34,6 +34,9 @@ import type {
   EthereumIbcClient,
 } from "./IbcClient.js";
 import {
+  getLogsChunked,
+} from "./logs.js";
+import {
   IBC_STORE_COMMITMENT_SLOT, routerSourceAbi,
 } from "./sourceAbi.js";
 import {
@@ -146,15 +149,76 @@ export async function header(c: EthereumIbcClient, height: number): Promise<Ethe
   };
 }
 
-/** The latest finalized slot: what a counterparty light client can reach. */
-export async function latestHeader(c: EthereumIbcClient): Promise<EthereumHeader> {
-  const fin = await c.beacon.finalityUpdate();
-  return header(c, Number(fin.finalized_header.beacon.slot));
+/**
+ * How many slots past an event's slot the first header that can prove it
+ * is. Before Gloas a beacon block commits to its own slot's execution
+ * payload, so a proof at slot S (see proveAt) covers an event in S's block:
+ * 0. From Gloas (EIP-7732) on it commits only to the latest payload before
+ * it, its bid's parent_block_hash, which is also the execution header the
+ * gno-side client stores for the slot (finalizedExecution): 1.
+ */
+export async function eventProofOffset(c: EthereumIbcClient, slot: number): Promise<number> {
+  const p = await chainParams(c);
+  return BigInt(slot) / p.slotsPerEpoch >= p.forks.GLOAS.epoch ? 1 : 0;
 }
 
-export async function waitOneBlock(c: EthereumIbcClient): Promise<void> {
+/**
+ * The latest finalized slot, what a counterparty light client can reach, at
+ * the time gno's Ethereum client stores for it: the timestamp of the
+ * execution block the slot's beacon block commits to (finalizedExecution in
+ * the client). Before Gloas that is the slot's own payload, at the slot's
+ * time; from Gloas on it is the previous payload, a slot or more earlier, and
+ * a timeout decided against the slot's own time could be proven at a
+ * consensus state that predates it.
+ */
+export async function latestHeader(c: EthereumIbcClient): Promise<EthereumHeader> {
+  const fin = await c.beacon.finalityUpdate();
+  const h = fin.finalized_header;
+  const timestamp = h.execution
+    ? BigInt(h.execution.timestamp)
+    : await executionTimestamp(c, headerBlockHash(h));
+  return {
+    height: Number(h.beacon.slot),
+    time: {
+      seconds: timestamp,
+      nanos: 0,
+    },
+  };
+}
+
+const executionTimestamps = new WeakMap<EthereumIbcClient, Map<string, bigint>>();
+
+/** The timestamp of the execution block blockHash, verified against the hash; finalized blocks never change. */
+async function executionTimestamp(c: EthereumIbcClient, blockHash: string): Promise<bigint> {
+  let cache = executionTimestamps.get(c);
+  if (!cache) {
+    cache = new Map();
+    executionTimestamps.set(c, cache);
+  }
+  const key = blockHash.toLowerCase();
+  let ts = cache.get(key);
+  if (ts === undefined) {
+    ts = (await executionHeader(c.publicClient, blockHash)).timestamp;
+    cache.set(key, ts);
+  }
+  return ts;
+}
+
+/** Waits one slot, or until deadline (epoch milliseconds) if that comes first. */
+export async function waitOneBlock(c: EthereumIbcClient, deadline?: number): Promise<void> {
   const p = await chainParams(c);
-  await sleep(Number(p.secondsPerSlot) * 1000);
+  const slot = Number(p.secondsPerSlot) * 1000;
+  await sleep(deadline === undefined ? slot : Math.max(0, Math.min(slot, deadline - Date.now())));
+}
+
+/**
+ * The slot of the execution RPC's latest block, which serves the router's
+ * events: before Gloas the beacon node can finalize slots this RPC has not
+ * reached yet.
+ */
+export async function scanHorizon(c: EthereumIbcClient): Promise<number> {
+  const p = await chainParams(c);
+  return Number(slotAt(p, (await c.publicClient.getBlock()).timestamp));
 }
 
 export async function waitForIndexer(_c: EthereumIbcClient): Promise<void> {
@@ -167,31 +231,59 @@ export async function getHeaderSummary(_c: EthereumIbcClient, _height: number): 
 
 // --- blocks and slots ---
 
-const timestampCache = new WeakMap<EthereumIbcClient, Map<bigint, bigint>>();
+/** Timestamps of finalized blocks, which no reorg can replace. */
+const finalizedTimestamps = new WeakMap<EthereumIbcClient, Map<bigint, bigint>>();
 
-async function blockTimestamp(c: EthereumIbcClient, n: bigint): Promise<bigint> {
-  let cache = timestampCache.get(c);
-  if (!cache) {
-    cache = new Map();
-    timestampCache.set(c, cache);
+/**
+ * The block timestamps one scan reads. A block at or below the RPC's
+ * finalized block, read as the scan starts, is cached for good; any other
+ * only for the scan: a reorg can put another block, at another slot, at its
+ * number, and a timestamp kept from the old fork would map slots to the
+ * wrong blocks, ending a later range short of the bound the link saves.
+ */
+class ScanTimestamps {
+  private readonly scan = new Map<bigint, bigint>();
+  private readonly finalized: Map<bigint, bigint>;
+
+  public constructor(private readonly c: EthereumIbcClient, private readonly finalizedNumber: bigint) {
+    let cache = finalizedTimestamps.get(c);
+    if (!cache) {
+      cache = new Map();
+      finalizedTimestamps.set(c, cache);
+    }
+    this.finalized = cache;
   }
-  let ts = cache.get(n);
-  if (ts === undefined) {
-    ts = (await c.publicClient.getBlock({
-      blockNumber: n,
-    })).timestamp;
-    cache.set(n, ts);
+
+  public async of(n: bigint): Promise<bigint> {
+    const cache = n <= this.finalizedNumber ? this.finalized : this.scan;
+    let ts = cache.get(n);
+    if (ts === undefined) {
+      ts = (await this.c.publicClient.getBlock({
+        blockNumber: n,
+      })).timestamp;
+      cache.set(n, ts);
+    }
+    return ts;
   }
-  return ts;
+}
+
+async function scanTimestamps(c: EthereumIbcClient): Promise<ScanTimestamps> {
+  const finalized = await c.publicClient.getBlock({
+    blockTag: "finalized",
+  });
+  return new ScanTimestamps(c, finalized.number);
+}
+
+interface BlockRef {
+  number: bigint
+  timestamp: bigint
 }
 
 /**
- * The first block whose timestamp is at or after t, or the block after the
- * latest one. A binary search: missed slots make block numbers drift from
- * slots.
+ * The first block whose timestamp is at or after t, or the block after
+ * latest. A binary search: missed slots make block numbers drift from slots.
  */
-async function firstBlockAtOrAfter(c: EthereumIbcClient, t: bigint): Promise<bigint> {
-  const latest = await c.publicClient.getBlock();
+async function firstBlockAtOrAfter(timestamps: ScanTimestamps, t: bigint, latest: BlockRef): Promise<bigint> {
   if (latest.timestamp < t) {
     return latest.number + 1n;
   }
@@ -199,7 +291,7 @@ async function firstBlockAtOrAfter(c: EthereumIbcClient, t: bigint): Promise<big
   let hi = latest.number;
   while (lo < hi) {
     const mid = (lo + hi) / 2n;
-    if (await blockTimestamp(c, mid) < t) {
+    if (await timestamps.of(mid) < t) {
       lo = mid + 1n;
     }
     else {
@@ -209,17 +301,41 @@ async function firstBlockAtOrAfter(c: EthereumIbcClient, t: bigint): Promise<big
   return lo;
 }
 
-/** Blocks of slots in (minSlot, maxSlot), the link's exclusive height range. */
+/**
+ * Blocks of slots in (minSlot, maxSlot], the link's scan window: a round's
+ * floor is the bound the last one reached, so the windows tile the chain.
+ * Without a minimum slot (a path's first check) the range starts at the
+ * chain config's fromBlock, the router's deployment block (0 without one);
+ * without a maximum it ends at the latest block, resolved to a number so
+ * the scan can go in chunks.
+ */
 async function blockRange(c: EthereumIbcClient, minSlot: number | undefined, maxSlot: number | undefined): Promise<{
   fromBlock: bigint
-  toBlock: bigint | "latest"
+  toBlock: bigint
+  timestamps: ScanTimestamps
 }> {
   const p = await chainParams(c);
-  const fromBlock = minSlot === undefined ? 0n : await firstBlockAtOrAfter(c, slotTime(p, BigInt(minSlot) + 1n));
-  const toBlock = maxSlot === undefined ? "latest" : await firstBlockAtOrAfter(c, slotTime(p, BigInt(maxSlot))) - 1n;
+  const timestamps = await scanTimestamps(c);
+  const floor = BigInt(c.config.fromBlock ?? "0");
+  // One read of the head, from which the whole range is derived and against
+  // which it is checked: a second read, from a node behind a load balancer
+  // that lags the first, could end the range short of maxSlot while the
+  // check passed, and the link save a floor past blocks never read.
+  const latest = await c.publicClient.getBlock();
+  if (maxSlot !== undefined) {
+    const head = slotAt(p, latest.timestamp);
+    if (head < BigInt(maxSlot)) {
+      throw new Error(`the execution RPC is at slot ${head}, not yet at ${maxSlot}: retry later`);
+    }
+  }
+  const fromBlock = minSlot === undefined ? floor : await firstBlockAtOrAfter(timestamps, slotTime(p, BigInt(minSlot) + 1n), latest);
+  const toBlock = maxSlot === undefined
+    ? latest.number
+    : await firstBlockAtOrAfter(timestamps, slotTime(p, BigInt(maxSlot) + 1n), latest) - 1n;
   return {
-    fromBlock,
+    fromBlock: fromBlock < floor ? floor : fromBlock,
     toBlock,
+    timestamps,
   };
 }
 
@@ -263,21 +379,26 @@ export async function querySentPacketsV2(
 ): Promise<PacketV2WithMetadata[]> {
   const p = await chainParams(c);
   const range = await blockRange(c, minHeight, maxHeight);
-  if (range.toBlock !== "latest" && range.toBlock < range.fromBlock) {
+  if (range.toBlock < range.fromBlock) {
     return [];
   }
-  const logs = await c.publicClient.getContractEvents({
-    address: c.config.router,
-    abi: routerSourceAbi,
-    eventName: "SendPacket",
-    args: {
-      clientId: clientID,
-    },
-    ...range,
-  });
+  const logs = await getLogsChunked(
+    (fromBlock, toBlock) => c.publicClient.getContractEvents({
+      address: c.config.router,
+      abi: routerSourceAbi,
+      eventName: "SendPacket",
+      args: {
+        clientId: clientID,
+      },
+      fromBlock,
+      toBlock,
+    }),
+    range.fromBlock,
+    range.toBlock,
+  );
   return Promise.all(logs.map(async log => ({
     packet: toPacketV2(log.args.packet as AbiPacket),
-    height: Number(slotAt(p, await blockTimestamp(c, log.blockNumber))),
+    height: Number(slotAt(p, await range.timestamps.of(log.blockNumber))),
   })));
 }
 
@@ -289,18 +410,23 @@ export async function queryWrittenAcksV2(
 ): Promise<AckV2WithMetadata[]> {
   const p = await chainParams(c);
   const range = await blockRange(c, minHeight, maxHeight);
-  if (range.toBlock !== "latest" && range.toBlock < range.fromBlock) {
+  if (range.toBlock < range.fromBlock) {
     return [];
   }
-  const logs = await c.publicClient.getContractEvents({
-    address: c.config.router,
-    abi: routerSourceAbi,
-    eventName: "WriteAcknowledgement",
-    args: {
-      clientId: clientID,
-    },
-    ...range,
-  });
+  const logs = await getLogsChunked(
+    (fromBlock, toBlock) => c.publicClient.getContractEvents({
+      address: c.config.router,
+      abi: routerSourceAbi,
+      eventName: "WriteAcknowledgement",
+      args: {
+        clientId: clientID,
+      },
+      fromBlock,
+      toBlock,
+    }),
+    range.fromBlock,
+    range.toBlock,
+  );
   return Promise.all(logs.map(async (log) => {
     const acks = log.args.acknowledgements as readonly Hex[];
     if (acks.length !== 1) {
@@ -310,19 +436,54 @@ export async function queryWrittenAcksV2(
       // The app acknowledgement as the router stores it (no wrapper).
       acknowledgement: hexToBytes(acks[0]),
       originalPacket: toPacketV2(log.args.packet as AbiPacket),
-      height: Number(slotAt(p, await blockTimestamp(c, log.blockNumber))),
+      height: Number(slotAt(p, await range.timestamps.of(log.blockNumber))),
       txHash: log.transactionHash.slice(2).toUpperCase(),
       txEvents: [],
     };
   }));
 }
 
-async function commitment(c: EthereumIbcClient, path: Uint8Array): Promise<Hex> {
+/**
+ * The state a router query reads: the latest block, or a given one, such as
+ * a finalized snapshot's, which no reorg can undo.
+ */
+export type StateTag = "latest" | bigint;
+
+/** A finalized block of the execution RPC, and the slot it is at. */
+export interface FinalizedSnapshot {
+  number: bigint
+  slot: number
+}
+
+/**
+ * The execution RPC's latest finalized block, read once so that every query
+ * of a check reads the same state, and dated by its slot: a lagging RPC's
+ * finalized block can predate events the beacon node has long finalized.
+ */
+export async function finalizedSnapshot(c: EthereumIbcClient): Promise<FinalizedSnapshot> {
+  const p = await chainParams(c);
+  const block = await c.publicClient.getBlock({
+    blockTag: "finalized",
+  });
+  return {
+    number: block.number,
+    slot: Number(slotAt(p, block.timestamp)),
+  };
+}
+
+async function commitment(c: EthereumIbcClient, path: Uint8Array, at: StateTag = "latest"): Promise<Hex> {
   return c.publicClient.readContract({
     address: c.config.router,
     abi: routerSourceAbi,
     functionName: "getCommitment",
     args: [keccak256(path)],
+    ...(at === "latest"
+      ? {
+        blockTag: "latest" as const,
+      }
+      : {
+        blockNumber: at,
+      }),
     // Optional in viem, but required by its types without strictNullChecks.
     authorizationList: undefined,
   });
@@ -330,15 +491,18 @@ async function commitment(c: EthereumIbcClient, path: Uint8Array): Promise<Hex> 
 
 const ZERO = `0x${"00".repeat(32)}`;
 
-/** Packets sent to clientId that the router has no receipt for. */
-export async function queryUnreceivedPacketsV2(c: EthereumIbcClient, clientId: string, sequences: readonly number[]): Promise<number[]> {
-  const receipts = await Promise.all(sequences.map(s => commitment(c, packetPath(clientId, 2, BigInt(s)))));
+/** Packets sent to clientId that the router has no receipt for, at the latest or a given block. */
+export async function queryUnreceivedPacketsV2(c: EthereumIbcClient, clientId: string, sequences: readonly bigint[], at: StateTag = "latest"): Promise<bigint[]> {
+  const receipts = await Promise.all(sequences.map(s => commitment(c, packetPath(clientId, 2, s), at)));
   return sequences.filter((_, i) => receipts[i] === ZERO);
 }
 
-/** Packets sent from clientId whose commitment is still there: not yet acknowledged. */
-export async function queryUnreceivedAcksV2(c: EthereumIbcClient, clientId: string, sequences: readonly number[]): Promise<number[]> {
-  const commitments = await Promise.all(sequences.map(s => commitment(c, packetPath(clientId, 1, BigInt(s)))));
+/**
+ * Packets sent from clientId whose commitment is still there, at the latest
+ * or a given block: neither acknowledged nor timed out.
+ */
+export async function queryUnreceivedAcksV2(c: EthereumIbcClient, clientId: string, sequences: readonly bigint[], at: StateTag = "latest"): Promise<bigint[]> {
+  const commitments = await Promise.all(sequences.map(s => commitment(c, packetPath(clientId, 1, s), at)));
   return sequences.filter((_, i) => commitments[i] !== ZERO);
 }
 

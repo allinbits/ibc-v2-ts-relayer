@@ -151,8 +151,24 @@ export abstract class BaseIbcClient<T extends IbcClientTypes = IbcClientTypes> {
   abstract timeoutHeight(blocksInFuture: number): Promise<Height>;
   abstract header(height: number): Promise<T["header"]>;
   abstract latestHeader(): Promise<T["header"]>;
-  abstract waitOneBlock(): Promise<void>;
+  /** Waits for the next block, or until deadline (epoch milliseconds) if one is given and passes first. */
+  abstract waitOneBlock(deadline?: number): Promise<void>;
   abstract waitForIndexer(): Promise<void>;
+  /**
+   * The lowest block the node still serves, when it says: the misbehaviour
+   * monitor skips a header it cannot read only below it, as pruned for good.
+   * Undefined for a node that does not report it (gno does not prune).
+   */
+  public async earliestAvailableHeight(): Promise<number | undefined> {
+    return undefined;
+  }
+  /**
+   * The highest height whose packet and acknowledgement events the event
+   * queries (querySentPacketsV2, queryWrittenAcksV2) serve completely: the
+   * height the indexer or node behind them has reached. A scan past it
+   * would find nothing there yet, and a floor past it skip those events.
+   */
+  abstract scanHorizon(): Promise<number>;
 
   /* helper methods for specific clients on this chain */
   abstract getUnbondingPeriod(clientId: string): Promise<number>;
@@ -278,8 +294,8 @@ export abstract class BaseIbcClient<T extends IbcClientTypes = IbcClientTypes> {
   abstract queryUnreceivedPackets(portId: string, channelId: string, sequences: readonly number[]): Promise<number[]>;
   abstract queryUnreceivedAcks(portId: string, channelId: string, sequences: readonly number[]): Promise<number[]>;
   abstract queryCommitments(portId: string, channelId: string, sequence: bigint): Promise<Uint8Array>;
-  abstract queryUnreceivedPacketsV2(clientId: string, sequences: readonly number[]): Promise<number[]>;
-  abstract queryUnreceivedAcksV2(clientId: string, sequences: readonly number[]): Promise<number[]>;
+  abstract queryUnreceivedPacketsV2(clientId: string, sequences: readonly bigint[]): Promise<bigint[]>;
+  abstract queryUnreceivedAcksV2(clientId: string, sequences: readonly bigint[]): Promise<bigint[]>;
   abstract queryCommitmentsV2(clientId: string, sequence: bigint): Promise<Uint8Array>;
 
   /*

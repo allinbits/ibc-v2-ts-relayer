@@ -70,7 +70,7 @@ import {
   parseClientStatus, timestampToNanos,
 } from "../../utils/misbehaviour.js";
 import {
-  buildGnoClientState, buildGnoConsensusState, buildTendermintClientState, checkAndParseOp, convertProofsToIcs23, getErrorMessage, heightQueryString, isTrustVerifyError, mergeUint8Arrays, parsePacketsFromBlockResult, parsePacketsFromBlockResultV2, parsePacketsFromTendermintEvents, parsePacketsFromTendermintEventsV2, parseRevisionNumber, subtractBlock, timestampFromDateNanos, toIntHeight, validateIbcIdentifier,
+  buildGnoClientState, buildGnoConsensusState, buildTendermintClientState, checkAndParseOp, convertProofsToIcs23, getErrorMessage, heightQueryString, isTrustVerifyError, mergeUint8Arrays, parsePacketsFromBlockResult, parsePacketsFromBlockResultV2, parsePacketsFromTendermintEvents, parsePacketsFromTendermintEventsV2, parseRevisionNumber, revisionNumberFor, subtractBlock, timestampFromDateNanos, toIntHeight, validateIbcIdentifier,
 } from "../../utils/utils.js";
 import {
   BaseIbcClient, BaseIbcClientOptions, isEthereum, isGno, isTendermint,
@@ -88,6 +88,9 @@ import {
   acknowledgement,
   createClientTemplate, recvPacket, registerCounterParty, timeout, updateClientTemplate,
 } from "./queries.js";
+import {
+  parseRenderPage, RENDER_PAGE_LIMIT, renderedCommitment, renderedConsensusState, renderedSequences, RenderList, RenderPage,
+} from "./render.js";
 
 export type GnoIbcClientOptions = CreateWalletOptions & BaseIbcClientOptions & {
   gasPrice: GasPrice
@@ -102,9 +105,6 @@ export type GnoIbcClientOptions = CreateWalletOptions & BaseIbcClientOptions & {
  * a new token already stores about 2,890,000ugnot worth of data.
  */
 export const GNO_DEFAULT_MAX_DEPOSIT = 20_000_000;
-
-/** Maximum page size of the IBC core realm's paginated render views */
-const GNO_RENDER_PAGE_LIMIT = 100;
 
 const GNO_GAS_CREATE_CLIENT = 100_000_000;
 const GNO_GAS_UPDATE_CLIENT = 200_000_000;
@@ -177,7 +177,9 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     const chainId = (await tmClient.status()).nodeInfo.network;
     options.chainId = chainId;
     options.clientType = ClientType.Gno;
-    options.revisionNumber = parseRevisionNumber(chainId);
+    // GNO_REVISION_NUMBERS ("chainId=revision,...") overrides the revision the
+    // chain id encodes, to match a counterparty light client set up otherwise.
+    options.revisionNumber = revisionNumberFor(chainId, process.env.GNO_REVISION_NUMBERS);
     signer.connect(provider);
     return new GnoIbcClient(
       signer, tmClient, graphClient, options as GnoIbcClientOptions,
@@ -276,19 +278,40 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     return this.revisionHeight(block);
   }
 
-  public async waitOneBlock(): Promise<void> {
-    // ensure this works
-    const start = await this.currentHeight();
-    let end: number;
-    do {
-      await sleep(this.estimatedBlockTime);
-      end = await this.currentHeight();
-    } while (end === start);
+  /**
+   * Waits until the chain's height moves, polling every estimated block time.
+   * With a deadline (epoch milliseconds) it returns once that passes too: a
+   * halted chain otherwise holds the caller forever.
+   */
+  public async waitOneBlock(deadline?: number): Promise<void> {
     // TODO: this works but only for websocket connections, is there some code that falls back to polling in cosmjs?
     // await firstEvent(this.tm.subscribeNewBlockHeader());
+    const start = await this.currentHeight();
+    for (;;) {
+      const wait = deadline === undefined ? this.estimatedBlockTime : Math.min(this.estimatedBlockTime, deadline - Date.now());
+      if (wait <= 0) {
+        return;
+      }
+      await sleep(wait);
+      if (await this.currentHeight() !== start) {
+        return;
+      }
+    }
   }
 
   // we may have to wait a bit before a tx returns and making queries on the event log
+  /** The tx-indexer's latest indexed block: the events are read from it. */
+  public async scanHorizon(): Promise<number> {
+    const data = await this.graphClient.request<{
+      latestBlockHeight?: unknown
+    }>("query latest { latestBlockHeight }");
+    const height = data?.latestBlockHeight;
+    if (typeof height !== "number" || !Number.isSafeInteger(height) || height < 0) {
+      throw new Error(`tx-indexer answered latestBlockHeight ${JSON.stringify(height)}`);
+    }
+    return height;
+  }
+
   public async waitForIndexer(): Promise<void> {
     await sleep(this.estimatedIndexerTime);
   }
@@ -542,43 +565,21 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     if (type === ClientType.Ethereum) {
       return [];
     }
-    type RenderedConsensusState = {
-      height: {
-        revision_number: number
-        revision_height: number
-      }
-      timestamp: number
-      root: string
-      next_validators_hash: string
-    };
-    type Page = {
-      items: RenderedConsensusState[]
-      page: number
-      total: number
-    };
     // Pages are sorted by height, so read backwards from the last page until
-    // reaching heights that were already checked.
-    const path = `clients/${validateIbcIdentifier(clientId, "clientId")}/consensus_states?limit=${GNO_RENDER_PAGE_LIMIT}`;
-    const firstPage = await this.renderCoreRealm<Page>(`${path}&page=1`);
-    const rendered: RenderedConsensusState[] = [];
-    for (let page = firstPage.total; page >= 1; page--) {
-      const {
-        items,
-      } = page === 1 ? firstPage : await this.renderCoreRealm<Page>(`${path}&page=${page}`);
-      const unchecked = items.filter(item => BigInt(item.height.revision_height) > afterRevisionHeight);
+    // reaching heights that were already checked. Every page is read at one
+    // height: one pruned between two reads would shift a later state onto
+    // an earlier page, and the monitor's cursor past it unchecked.
+    const list = await this.openRenderList(`gno.land/r/aib/ibc/core:clients/${validateIbcIdentifier(clientId, "clientId")}/consensus_states`);
+    const rendered: ConsensusStateSummary[] = [];
+    for (let page = list.first.total; page >= 1; page--) {
+      const items = (await list.page(page)).items.map(item => renderedConsensusState(item, clientId));
+      const unchecked = items.filter(item => item.revisionHeight > afterRevisionHeight);
       rendered.unshift(...unchecked);
       if (unchecked.length < items.length) {
         break;
       }
     }
-    return rendered.slice(0, limit).map(item => ({
-      revisionNumber: BigInt(item.height.revision_number),
-      revisionHeight: BigInt(item.height.revision_height),
-      timestampNanos: BigInt(item.timestamp) * 1_000_000_000n,
-      timestampPrecision: "seconds",
-      root: fromBase64(item.root),
-      nextValidatorsHash: fromBase64(item.next_validators_hash),
-    }));
+    return rendered.slice(0, limit);
   }
 
   public async getHeaderSummary(height: number): Promise<HeaderSummary> {
@@ -2007,64 +2008,65 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
     throw new Error("IBC v1 is not supported on Gno clients yet.");
   }
 
-  public async pagedAbciQuery(path: string, query: string): Promise<unknown[]> {
-    const result = await this.tm.abciQuery({
-      path,
-      data: Buffer.from(query, "utf-8"),
-    });
-    if (result.responseBase.error) {
-      throw new Error("Query: " + query + " failed. Error: " + result.responseBase.error);
-    }
-    const items = [];
-    try {
-      const data = JSON.parse(Buffer.from(result.responseBase.data).toString("utf-8"));
-      if (Array.isArray(data)) {
-        return data;
+  /**
+   * Opens a list the IBC core realm renders (query is the full vm/qrender
+   * data, with or without a "?"). A list of several pages is read at one
+   * height, as items could otherwise shift between pages past the reads,
+   * and every page must report the first one's page count. Throws on an
+   * error answer or a malformed one (see render.ts): only a well-formed
+   * list is one.
+   */
+  public async openRenderList(query: string): Promise<RenderList> {
+    const sep = query.includes("?") ? "&" : "?";
+    const fetchPage = async (page: number, height?: number): Promise<RenderPage> => {
+      const pageQuery = `${query}${sep}limit=${RENDER_PAGE_LIMIT}&page=${page}`;
+      const result = await this.tm.abciQuery({
+        path: "vm/qrender",
+        data: Buffer.from(pageQuery, "utf-8"),
+        height,
+      });
+      if (result.responseBase.error) {
+        throw new Error("Query: " + pageQuery + " failed. Error: " + result.responseBase.error);
       }
-      else {
-        if (data.items && Array.isArray(data.items) && data.total === 1) {
-          return data.items;
-        }
-        else {
-          if (data.total > 1) {
-            items.push(...data.items);
-            for (let i = 2; i <= data.total; i++) {
-              const result = await this.tm.abciQuery({
-                path,
-                data: Buffer.from(query + "&page=" + i, "utf-8"),
-              });
-              if (result.responseBase.error) {
-                throw new Error("Query: " + query + "&page=" + i + " failed. Error: " + result.responseBase.error);
-              }
-              const pageData = JSON.parse(Buffer.from(result.responseBase.data).toString("utf-8"));
-              if (pageData.items && Array.isArray(pageData.items)) {
-                items.push(...pageData.items);
-              }
-              else {
-                throw new Error("Invalid data format for page " + i + ": " + result.responseBase.data);
-              }
-            }
-          }
-        }
-      }
-      return items;
+      return parseRenderPage(Buffer.from(result.responseBase.data).toString("utf-8"), pageQuery, page);
+    };
+    let first = await fetchPage(1);
+    let height: number | undefined;
+    if (first.total > 1) {
+      height = await this.currentHeight();
+      first = await fetchPage(1, height);
     }
-    catch (e) {
-      throw new Error(`Failed to parse query result for query ${query}: ${getErrorMessage(e)}`);
-    }
+    const pinned = first;
+    return {
+      first: pinned,
+      page: async (page: number) => {
+        if (page === 1) {
+          return pinned;
+        }
+        const next = await fetchPage(page, height);
+        if (next.total !== pinned.total) {
+          throw new Error(`query ${query}: page ${page} counts ${next.total} pages, page 1 ${pinned.total}, at the same height`);
+        }
+        return next;
+      },
+    };
   }
 
-  public async queryUnreceivedPacketsV2(clientId: string, sequences: readonly number[]): Promise<number[]> {
-    try {
-      const data = await this.pagedAbciQuery(
-        "vm/qrender",
-        `gno.land/r/aib/ibc/core:clients/${clientId}/packet_receipts`,
-      );
+  /** Every item of a list the IBC core realm renders: see openRenderList. */
+  public async pagedAbciQuery(query: string): Promise<unknown[]> {
+    const list = await this.openRenderList(query);
+    const items = [...list.first.items];
+    for (let page = 2; page <= list.first.total; page++) {
+      items.push(...(await list.page(page)).items);
+    }
+    return items;
+  }
 
-      const receivedSet = new Set(data.map((item: {
-        sequence: string
-      }) => BigInt(item.sequence)));
-      return sequences.filter(seq => !receivedSet.has(BigInt(seq)));
+  public async queryUnreceivedPacketsV2(clientId: string, sequences: readonly bigint[]): Promise<bigint[]> {
+    try {
+      const query = `gno.land/r/aib/ibc/core:clients/${clientId}/packet_receipts`;
+      const received = renderedSequences(await this.pagedAbciQuery(query), query);
+      return sequences.filter(seq => !received.has(seq));
     }
     catch (e) {
       throw new Error(`Failed to parse unreceived packets for client ID ${clientId} and sequences ${sequences}: ${getErrorMessage(e)}`);
@@ -2082,40 +2084,23 @@ export class GnoIbcClient extends BaseIbcClient<GnoIbcClientTypes> {
   }
 
   public async queryCommitmentsV2(clientId: string, sequence: bigint): Promise<Uint8Array> {
-    try {
-      const data = await this.pagedAbciQuery("vm/qrender", `gno.land/r/aib/ibc/core:clients/${clientId}/packet_commitments`);
-
-      const commitment = data.find((item: {
-        sequence: string
-      }) => BigInt(item.sequence) === sequence);
-      if (commitment) {
-        return fromBase64((commitment as {
-          data: string
-        }).data);
-      }
-      else {
-        throw new Error(`Commitment for client ID ${clientId} and sequence ${sequence} not found in data.`);
-      }
+    const query = `gno.land/r/aib/ibc/core:clients/${clientId}/packet_commitments`;
+    const commitment = renderedCommitment(await this.pagedAbciQuery(query), sequence, query);
+    if (!commitment) {
+      throw new Error(`Commitment for client ID ${clientId} and sequence ${sequence} not found in data.`);
     }
-    catch (e) {
-      throw new Error(`Failed to parse commitment for client ID ${clientId} and sequence ${sequence}: ${getErrorMessage(e)}`);
-    }
+    return commitment;
   }
 
   public async queryUnreceivedAcks(_portId: string, _channelId: string, _sequences: readonly number[]): Promise<number[]> {
     throw new Error("IBC v1 is not supported on Gno clients yet.");
   }
 
-  public async queryUnreceivedAcksV2(clientId: string, sequences: readonly number[]): Promise<number[]> {
+  public async queryUnreceivedAcksV2(clientId: string, sequences: readonly bigint[]): Promise<bigint[]> {
     try {
-      const data = await this.pagedAbciQuery(
-        "vm/qrender", `gno.land/r/aib/ibc/core:clients/${clientId}/packet_commitments`,
-      );
-
-      const committedSet = new Set(data.map((item: {
-        sequence: string
-      }) => BigInt(item.sequence)));
-      return sequences.filter(seq => committedSet.has(BigInt(seq)));
+      const query = `gno.land/r/aib/ibc/core:clients/${clientId}/packet_commitments`;
+      const committed = renderedSequences(await this.pagedAbciQuery(query), query);
+      return sequences.filter(seq => committed.has(seq));
     }
     catch (e) {
       throw new Error(`Failed to parse unreceived ACKs for client ID ${clientId} and sequences ${sequences}: ${getErrorMessage(e)}`);

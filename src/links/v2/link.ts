@@ -5,7 +5,7 @@ import {
   Height,
 } from "@atomone/atomone-types/ibc/core/client/v1/client.js";
 import {
-  arrayContentEquals, isDefined,
+  arrayContentEquals,
 } from "@cosmjs/utils";
 import * as winston from "winston";
 
@@ -46,6 +46,15 @@ import {
  * we have `Side` to select if we initialize from A or B.
  */
 export type Side = "A" | "B";
+
+/**
+ * How many blocks (Ethereum: slots) updateClientToHeight waits for the
+ * source's provable header to reach the height it needs before giving up on
+ * this round, counted both in waits and in the time that many blocks take.
+ * Ethereum finality normally takes two to three epochs (64 to 96 slots);
+ * past this the relay loop retries later rather than hanging.
+ */
+const MAX_HEADER_WAIT_BLOCKS = 150;
 
 export function otherSide(side: Side): Side {
   if (side === "A") {
@@ -422,11 +431,46 @@ export class Link {
       return clientState.latestHeight;
     }
 
-    const curHeight = (await src.client.latestHeader()).height;
-    if (curHeight < minHeight) {
-      await src.client.waitOneBlock();
+    // An update can only reach the source's latest provable header: its
+    // latest block for a Tendermint chain, its latest finalized slot for
+    // Ethereum, which trails the head by two epochs or more. Below minHeight
+    // it is no use, as every proof is then taken at a state before the event
+    // it is for, so wait for the header to get there before updating.
+    await this.waitForHeader(source, src.client, minHeight);
+    const height = await this.updateClient(source);
+    if (Number(height.revisionHeight) < minHeight) {
+      throw new Error(
+        `client on ${this.otherChain(source)} updated to height ${height.revisionHeight}, below the needed ${minHeight}`,
+      );
     }
-    return this.updateClient(source);
+    return height;
+  }
+
+  /** Waits until the source's latest provable header is at or past minHeight. */
+  private async waitForHeader(
+    source: Side,
+    src: TendermintIbcClient | GnoIbcClient | EthereumIbcClient,
+    minHeight: number,
+  ): Promise<void> {
+    let height = (await src.latestHeader()).height;
+    if (height >= minHeight) {
+      return;
+    }
+    this.logger.info(
+      `Waiting for ${this.chain(source)} to reach height ${minHeight} (latest provable header: ${height})`,
+    );
+    // A halted chain never produces the block waitOneBlock waits for, so
+    // the wait is bounded in time as well as in blocks.
+    const deadline = Date.now() + MAX_HEADER_WAIT_BLOCKS * src.estimatedBlockTime;
+    for (let waited = 0; height < minHeight; waited++) {
+      if (waited >= MAX_HEADER_WAIT_BLOCKS || Date.now() >= deadline) {
+        throw new Error(
+          `${this.chain(source)} has not reached height ${minHeight} after ${waited} blocks (latest provable header: ${height}); retry later`,
+        );
+      }
+      await src.waitOneBlock(deadline);
+      height = (await src.latestHeader()).height;
+    }
   }
 
   /**
@@ -470,76 +514,55 @@ export class Link {
     heights: RelayedHeights
     info: RelayInfo
   }> {
-    // FIXME: is there a cleaner way to get the height we query at?
-    const [packetHeightA, packetHeightB, packetsA, packetsB]
-      = await Promise.all([
-        this.endA.client.currentHeight(),
-        this.endB.client.currentHeight(),
-        this.getPendingPackets("A", {
-          minHeight: relayFrom.packetHeightA,
-        }),
-        this.getPendingPackets("B", {
-          minHeight: relayFrom.packetHeightB,
-        }),
-      ]);
+    // Each side's latest provable header, read once: its height bounds the
+    // scan of the side's own packets, and it decides which of the other
+    // side's packets have timed out.
+    const [provableA, provableB] = await Promise.all([this.provableHeader("A"), this.provableHeader("B")]);
+    const [packetBoundA, packetBoundB] = await Promise.all([this.scanBound("A", provableA), this.scanBound("B", provableB)]);
+    const [scannedA, scannedB] = await Promise.all([this.scanPackets("A", relayFrom.packetHeightA, packetBoundA), this.scanPackets("B", relayFrom.packetHeightB, packetBoundB)]);
+    const packetsA = scannedA.pending;
+    const packetsB = scannedB.pending;
 
-    const filteredPacketsA
-      = this.packetFilter !== null
-        ? packetsA.filter(packet => this.packetFilter?.(packet.packet))
-        : packetsA;
-    const filteredPacketsB
-      = this.packetFilter !== null
-        ? packetsB.filter(packet => this.packetFilter?.(packet.packet))
-        : packetsB;
+    const filteredPacketsA = this.filterPackets(packetsA);
+    const filteredPacketsB = this.filterPackets(packetsB);
 
-    const cutoffHeightA = await this.endB.client.timeoutHeight(
-      timedoutThresholdBlocks,
-    );
-    const cutoffTimeA
-      = secondsFromDateNanos(await this.endB.client.currentTime())
-        + timedoutThresholdSeconds;
-    const {
-      toSubmit: submitA, toTimeout: timeoutA,
-    } = splitPendingPackets(
-      cutoffHeightA, cutoffTimeA, filteredPacketsA,
-    );
-    const cutoffHeightB = await this.endA.client.timeoutHeight(
-      timedoutThresholdBlocks,
-    );
-    const cutoffTimeB
-      = secondsFromDateNanos(await this.endA.client.currentTime())
-        + timedoutThresholdSeconds;
-    const {
-      toSubmit: submitB, toTimeout: timeoutB,
-    } = splitPendingPackets(
-      cutoffHeightB, cutoffTimeB, filteredPacketsB,
-    );
+    const [
+      {
+        toSubmit: submitA, toTimeout: timeoutA, toWait: waitA,
+      },
+      {
+        toSubmit: submitB, toTimeout: timeoutB, toWait: waitB,
+      },
+    ] = await Promise.all([this.splitPackets("A", filteredPacketsA, provableB, timedoutThresholdBlocks, timedoutThresholdSeconds), this.splitPackets("B", filteredPacketsB, provableA, timedoutThresholdBlocks, timedoutThresholdSeconds)]);
     // FIXME: use the returned acks first? Then query for others?
     await Promise.all([this.relayPackets("A", submitA), this.relayPackets("B", submitB)]);
 
     // let's wait a bit to ensure our newly committed acks are indexed
     await Promise.all([this.endA.client.waitForIndexer(), this.endB.client.waitForIndexer()]);
 
-    const [ackHeightA, ackHeightB, acksA, acksB] = await Promise.all([
-      this.endA.client.currentHeight(),
-      this.endB.client.currentHeight(),
-      this.getPendingAcks("A", {
-        minHeight: relayFrom.ackHeightA,
-      }),
-      this.getPendingAcks("B", {
-        minHeight: relayFrom.ackHeightB,
-      }),
-    ]);
+    const [ackProvableA, ackProvableB] = await Promise.all([this.provableHeader("A"), this.provableHeader("B")]);
+    const [ackBoundA, ackBoundB] = await Promise.all([this.scanBound("A", ackProvableA), this.scanBound("B", ackProvableB)]);
+    const [ackScanA, ackScanB] = await Promise.all([this.scanAcks("A", relayFrom.ackHeightA, ackBoundA), this.scanAcks("B", relayFrom.ackHeightB, ackBoundB)]);
+    const acksA = ackScanA.pending;
+    const acksB = ackScanB.pending;
 
     await Promise.all([this.relayAcks("A", acksA), this.relayAcks("B", acksB)]);
 
-    await Promise.all([this.timeoutPackets("A", timeoutA), this.timeoutPackets("B", timeoutB)]);
+    // A timeout is proven at a header no older than the one that classified
+    // it: an older one can predate the timeout.
+    await Promise.all([this.timeoutPackets("A", timeoutA, provableB.height), this.timeoutPackets("B", timeoutB, provableA.height)]);
 
+    // A floor stays below every event whose effect is not final yet, so
+    // that a later round, after a restart too, scans it again: packets
+    // waiting to time out, and those whose receipt, timeout or ack a reorg
+    // of the chain holding it could still undo. That covers this round's
+    // transactions on such a chain, and earlier rounds' ones the scan found
+    // there in its latest state but not yet in its finalized one.
     const heights = {
-      packetHeightA,
-      packetHeightB,
-      ackHeightA,
-      ackHeightB,
+      packetHeightA: nextFloor(relayFrom.packetHeightA, boundBefore(packetBoundA, [...waitA, ...this.filterPackets(scannedA.unsettled), ...this.awaitingFinality("B", submitA), ...this.awaitingFinality("A", timeoutA)])),
+      packetHeightB: nextFloor(relayFrom.packetHeightB, boundBefore(packetBoundB, [...waitB, ...this.filterPackets(scannedB.unsettled), ...this.awaitingFinality("A", submitB), ...this.awaitingFinality("B", timeoutB)])),
+      ackHeightA: nextFloor(relayFrom.ackHeightA, boundBefore(ackBoundA, [...ackScanA.unsettled, ...this.awaitingFinality("B", acksA)])),
+      ackHeightB: nextFloor(relayFrom.ackHeightB, boundBefore(ackBoundB, [...ackScanB.unsettled, ...this.awaitingFinality("A", acksB)])),
     };
 
     const info: RelayInfo = {
@@ -555,48 +578,205 @@ export class Link {
     };
   }
 
+  private filterPackets(packets: readonly PacketV2WithMetadata[]): readonly PacketV2WithMetadata[] {
+    return this.packetFilter !== null
+      ? packets.filter(packet => this.packetFilter?.(packet.packet))
+      : packets;
+  }
+
+  /**
+   * The items whose transactions this round sent to a side's chain, if a
+   * reorg there can still undo them: Ethereum's writes return after one
+   * confirmation, well before finality. Tendermint and gno blocks are final
+   * once committed.
+   */
+  private awaitingFinality<T>(chain: Side, items: readonly T[]): readonly T[] {
+    return isEthereum(this.getEnds(chain).src.client) ? items : [];
+  }
+
+  /**
+   * How far past an event's height the first header that can prove it is,
+   * on a side's chain. A Tendermint or gno header commits to the app hash of
+   * the block before it: 1. An Ethereum finalized slot's state root already
+   * holds its own block's events before Gloas: see eventProofOffset.
+   */
+  private async proofOffset(side: Side, height: number): Promise<number> {
+    const client = this.getEnds(side).src.client;
+    return isEthereum(client) ? client.eventProofOffset(height) : 1;
+  }
+
+  /** The lowest header of a side that proves every one of the events at heights. */
+  private async provingHeight(side: Side, heights: readonly number[]): Promise<number> {
+    const proving = await Promise.all(heights.map(async h => h + await this.proofOffset(side, h)));
+    return Math.max(...proving);
+  }
+
+  /**
+   * The highest height of a side whose packets and acks can be relayed in
+   * this round: the highest its latest provable header proves, as
+   * relayPackets and relayAcks need a header at proofOffset past an event.
+   * An event past the bound stays unscanned until the header that proves it
+   * exists, and the loop never waits for one.
+   *
+   * A round scans (floor, bound] and hands the bound back as the next floor,
+   * so the scans tile the chain: a head read apart from the scan could stand
+   * past the blocks the scan covered, and the blocks between were lost.
+   */
+  private async scanBound(side: Side, provable: ProvableHeader): Promise<number> {
+    const [offset, horizon] = await Promise.all([this.proofOffset(side, provable.height), this.getEnds(side).src.client.scanHorizon()]);
+    // Nor past the height the side's event source has served: the round
+    // hands the bound back as the next floor, and a floor past events the
+    // source has yet to serve (a lagging indexer or RPC) skips them for good.
+    return Math.min(provable.height - offset, horizon);
+  }
+
+  /**
+   * A side's latest provable header, the latest one the other side's client
+   * can be updated to: the latest block of a Tendermint or gno chain, the
+   * latest finalized slot of Ethereum, which trails its head by two epochs
+   * or more. A proof the other side can verify is taken at this header or
+   * an earlier one.
+   */
+  private async provableHeader(side: Side): Promise<ProvableHeader> {
+    const client = this.getEnds(side).src.client;
+    if (isTendermint(client)) {
+      const header = await client.latestHeader();
+      return {
+        height: header.height,
+        time: secondsFromDateNanos(header.time),
+      };
+    }
+    if (isGno(client) || isEthereum(client)) {
+      const header = await client.latestHeader();
+      return {
+        height: Number(header.height),
+        time: Number(header.time.seconds),
+      };
+    }
+    throw new Error(
+      `relaying only supported for Tendermint/Gno/Ethereum clients, got ${client.clientType}`,
+    );
+  }
+
+  /**
+   * Splits the packets a side sent into those to deliver now, those to time
+   * out now, and those to leave waiting. A packet is delivered while it is
+   * live at the destination's head, where the receive executes, less the
+   * configured margin; it is timed out once it is dead at the destination's
+   * latest provable header, where the proof of non-receipt is taken, and no
+   * margin can bring that header forward. Dead at the head but not yet at
+   * the provable header, it waits for a later round.
+   *
+   * The two headers are one on a Tendermint or gno chain. On Ethereum the
+   * provable header is the finalized slot, 13 minutes or more behind the
+   * head: deciding timeouts against the head had the loop submit, round
+   * after round, a timeout the destination's client could not yet verify.
+   */
+  private async splitPackets(
+    source: Side,
+    packets: readonly PacketV2WithMetadata[],
+    provable: ProvableHeader,
+    timedoutThresholdBlocks: number,
+    timedoutThresholdSeconds: number,
+  ): Promise<SplitPackets> {
+    if (packets.length === 0) {
+      return {
+        toSubmit: [],
+        toTimeout: [],
+        toWait: [],
+      };
+    }
+    const {
+      dest,
+    } = this.getEnds(source);
+    const headHeight = await dest.client.timeoutHeight(timedoutThresholdBlocks);
+    const headTime = secondsFromDateNanos(await dest.client.currentTime()) + timedoutThresholdSeconds;
+    const {
+      toSubmit, toTimeout: dead,
+    } = splitPendingPackets(headHeight, headTime, packets);
+    const {
+      toSubmit: toWait, toTimeout,
+    } = splitPendingPackets(dest.client.revisionHeight(provable.height), provable.time, dead);
+    if (toWait.length > 0) {
+      this.logger.info(
+        `${toWait.length} packets sent from ${this.chain(source)} wait for the provable header of ${this.otherChain(source)} to pass their timeout`,
+      );
+    }
+    return {
+      toSubmit,
+      toTimeout,
+      toWait,
+    };
+  }
+
+  /** The packets sent in (floor, bound]; none when the bound is not past the floor. */
+  private async scanPackets(source: Side, floor: number | undefined, bound: number): Promise<Scan<PacketV2WithMetadata>> {
+    if (floor !== undefined && bound <= floor) {
+      return emptyScan();
+    }
+    return this.findPendingPackets(source, {
+      minHeight: floor,
+      maxHeight: bound,
+    });
+  }
+
+  /** The acks written in (floor, bound]; none when the bound is not past the floor. */
+  private async scanAcks(source: Side, floor: number | undefined, bound: number): Promise<Scan<AckV2WithMetadata>> {
+    if (floor !== undefined && bound <= floor) {
+      return emptyScan();
+    }
+    return this.findPendingAcks(source, {
+      minHeight: floor,
+      maxHeight: bound,
+    });
+  }
+
   public async getPendingPackets(
     source: Side,
     opts: QueryOpts = {
     },
   ): Promise<PacketV2WithMetadata[]> {
+    return (await this.findPendingPackets(source, opts)).pending;
+  }
+
+  /**
+   * The packets a side sent in a window that are neither received nor timed
+   * out, and those whose receipt or timeout is not final yet.
+   */
+  private async findPendingPackets(source: Side, opts: QueryOpts): Promise<Scan<PacketV2WithMetadata>> {
     this.logger.verbose(`Get pending packets on ${this.chain(source)}`);
     const {
       src, dest,
     } = this.getEnds(source);
     const allPackets = await src.querySentPackets(opts.minHeight, opts.maxHeight) as PacketV2WithMetadata[];
-    const toFilter = allPackets.map(({
-      packet,
-    }) => packet);
 
-    // This gets the subset of packets that were already processed on the receiving chain
-    const unreceived = await this.filterUnreceived(toFilter, dest.client.queryUnreceivedPacketsV2.bind(dest.client), packetId);
-    const unreceivedPackets = allPackets.filter(({
+    // The packets the receiving chain has no receipt for.
+    const unreceived = await this.filterUnreceived(allPackets.map(({
       packet,
-    }) =>
-      unreceived[packetId(packet)].has(Number(packet.sequence)),
-    );
+    }) => packet), dest.client.queryUnreceivedPacketsV2.bind(dest.client), packetId);
+    const isUnreceived = ({
+      packet,
+    }: PacketV2WithMetadata) => unreceived[packetId(packet)].has(packet.sequence);
+    const unreceivedPackets = allPackets.filter(isUnreceived);
+    const received = allPackets.filter(p => !isUnreceived(p));
 
-    // However, some of these may have already been submitted as timeouts on the source chain. Check and filter
-    const valid = await Promise.all(
-      unreceivedPackets.map(async (packet) => {
-        const {
-          sourceClient, sequence,
-        } = packet.packet;
-        try {
-          // this throws an error if no commitment there
-          await src.client.queryCommitmentsV2(
-            sourceClient, sequence,
-          );
-          return packet;
-        }
-        catch {
-          // Commitment not found - packet may have already been timed out
-          return undefined;
-        }
-      }),
-    );
-    return valid.filter(isDefined);
+    // Of those, the ones still committed on the source, not yet timed out.
+    // This query fails as a whole when the chain does not answer: reading
+    // each commitment on its own took any error for an absent commitment,
+    // dropping a pending packet below the next floor for good.
+    const committed = await this.filterUnreceived(unreceivedPackets.map(({
+      packet,
+    }) => packet), src.client.queryUnreceivedAcksV2.bind(src.client), ackId);
+    const isCommitted = ({
+      packet,
+    }: PacketV2WithMetadata) => committed[ackId(packet)].has(packet.sequence);
+
+    // A timed-out packet's send is at its own height on the source.
+    const [receiptsNotFinal, timeoutsNotFinal] = await Promise.all([this.receiptsNotFinal(dest.client, received), this.clearedNotFinal(src.client, unreceivedPackets.filter(p => !isCommitted(p)), p => p.packet, p => p.height)]);
+    return {
+      pending: unreceivedPackets.filter(isCommitted),
+      unsettled: [...receiptsNotFinal, ...timeoutsNotFinal],
+    };
   }
 
   public async getPendingAcks(
@@ -604,6 +784,14 @@ export class Link {
     opts: QueryOpts = {
     },
   ): Promise<AckV2WithMetadata[]> {
+    return (await this.findPendingAcks(source, opts)).pending;
+  }
+
+  /**
+   * The acks a side wrote in a window that the packet's sender has not
+   * processed, and those it has processed but not finally yet.
+   */
+  private async findPendingAcks(source: Side, opts: QueryOpts): Promise<Scan<AckV2WithMetadata>> {
     this.logger.verbose(`Get pending acks on ${this.chain(source)}`);
     const {
       src, dest,
@@ -618,49 +806,111 @@ export class Link {
     }) => originalPacket);
 
     const unreceived = await this.filterUnreceived(toFilter, dest.client.queryUnreceivedAcksV2.bind(dest.client), ackId);
-
-    return filteredAcks.filter(({
+    const isUnreceived = ({
       originalPacket: packet,
-    }) =>
-      unreceived[ackId(packet)].has(Number(packet.sequence)),
-    );
+    }: AckV2WithMetadata) => unreceived[ackId(packet)].has(packet.sequence);
+
+    const acked = filteredAcks.filter(a => !isUnreceived(a));
+    let unsettled: AckV2WithMetadata[] = [];
+    if (acked.length > 0 && isEthereum(dest.client)) {
+      // The packets were sent on the destination, at heights the acks do
+      // not carry; each was proven to this side's client of it, so it was
+      // sent at or below that client's latest height.
+      const clientState = await src.client.getLatestClientState(src.clientID, dest.client.clientType);
+      const proven = Number((clientState as {
+        latestHeight?: Height
+      }).latestHeight?.revisionHeight ?? Number.MAX_SAFE_INTEGER);
+      unsettled = await this.clearedNotFinal(dest.client, acked, a => a.originalPacket, () => proven);
+    }
+    return {
+      pending: filteredAcks.filter(isUnreceived),
+      unsettled,
+    };
+  }
+
+  /**
+   * Of the packets a chain holds a receipt for, those it does not hold one
+   * for in its finalized state: a reorg can still undo their receive, and
+   * only Ethereum's state can be reorged.
+   */
+  private async receiptsNotFinal(chain: BaseIbcClient, packets: readonly PacketV2WithMetadata[]): Promise<PacketV2WithMetadata[]> {
+    if (!isEthereum(chain) || packets.length === 0) {
+      return [];
+    }
+    const {
+      number,
+    } = await chain.finalizedSnapshot();
+    const unreceived = await this.filterUnreceived(packets.map(({
+      packet,
+    }) => packet), (client, sequences) => chain.queryUnreceivedPacketsV2(client, sequences, number), packetId);
+    return packets.filter(({
+      packet,
+    }) => unreceived[packetId(packet)].has(packet.sequence));
+  }
+
+  /**
+   * Of the packets whose commitment a chain has cleared, by an ack or a
+   * timeout, those whose clearing is not final: still committed in its
+   * finalized state, where a reorg can still undo the clearing, and only
+   * Ethereum's state can be reorged. sentBy gives a height the packet was
+   * sent at or before: a finalized state older than that, from an RPC that
+   * lags, has no commitment because the send is not in it yet, and proves
+   * nothing about the clearing.
+   */
+  private async clearedNotFinal<T>(chain: BaseIbcClient, items: readonly T[], packetOf: (item: T) => Packet, sentBy: (item: T) => number): Promise<T[]> {
+    if (!isEthereum(chain) || items.length === 0) {
+      return [];
+    }
+    const snapshot = await chain.finalizedSnapshot();
+    const before = items.filter(item => sentBy(item) > snapshot.slot);
+    const covered = items.filter(item => sentBy(item) <= snapshot.slot);
+    if (before.length > 0) {
+      this.logger.info(`${before.length} cleared packets on ${chain.chainId} were sent after its RPC's finalized slot ${snapshot.slot}: held until it passes them`);
+    }
+    const committed = await this.filterUnreceived(covered.map(packetOf), (client, sequences) => chain.queryUnreceivedAcksV2(client, sequences, snapshot.number), ackId);
+    return [
+      ...before,
+      ...covered.filter((item) => {
+        const packet = packetOf(item);
+        return committed[ackId(packet)].has(packet.sequence);
+      }),
+    ];
   }
 
   private async filterUnreceived(
     packets: Packet[],
     unreceivedQuery: (
       client: string,
-      sequences: readonly number[],
-    ) => Promise<number[]>,
+      sequences: readonly bigint[],
+    ) => Promise<bigint[]>,
     idFunc: (packet: Packet) => string,
-  ): Promise<Record<string, Set<number>>> {
+  ): Promise<Record<string, Set<bigint>>> {
     if (packets.length === 0) {
       return {
       };
     }
 
-    const packetsPerDestination: Record<string, number[]> = {
+    const sequencesPerClient: Record<string, bigint[]> = {
     };
     for (const packet of packets) {
       const key = idFunc(packet);
-      if (!packetsPerDestination[key]) {
-        packetsPerDestination[key] = [];
+      if (!sequencesPerClient[key]) {
+        sequencesPerClient[key] = [];
       }
-      packetsPerDestination[key].push(Number(packet.sequence));
+      sequencesPerClient[key].push(packet.sequence);
     }
     const unreceivedResponses = await Promise.all(
-      Object.entries(packetsPerDestination).map(
-        async ([destination, sequences]) => {
-          const [client, _] = destination.split(idDelim);
+      Object.entries(sequencesPerClient).map(
+        async ([client, sequences]) => {
           const notfound = await unreceivedQuery(client, sequences);
           return {
-            key: destination,
+            key: client,
             sequences: notfound,
           };
         },
       ),
     );
-    const unreceived: Record<string, Set<number>> = {
+    const unreceived: Record<string, Set<bigint>> = {
     };
     for (const {
       key, sequences,
@@ -691,7 +941,7 @@ export class Link {
     } = this.getEnds(source);
 
     // check if we need to update client at all
-    const neededHeight = Math.max(...packets.map(x => x.height)) + 1;
+    const neededHeight = await this.provingHeight(source, packets.map(x => x.height));
     const headerHeight = await this.updateClientToHeight(source, neededHeight);
 
     const submit = packets.map(({
@@ -736,7 +986,7 @@ export class Link {
     } = this.getEnds(source);
 
     // check if we need to update client at all
-    const neededHeight = Math.max(...acks.map(x => x.height)) + 1;
+    const neededHeight = await this.provingHeight(source, acks.map(x => x.height));
     const headerHeight = await this.updateClientToHeight(source, neededHeight);
 
     const proofs = await Promise.all(
@@ -752,9 +1002,14 @@ export class Link {
 
   // Source: the side that originally sent the packet
   // We need to relay a proof from dest -> source
+  //
+  // minProofHeight is the destination's header the packets were found timed
+  // out against: the proof is taken at it or a later one, never an earlier
+  // one, whose time can be before the timeout.
   public async timeoutPackets(
     source: Side,
     packets: readonly PacketV2WithMetadata[],
+    minProofHeight?: number,
   ): Promise<number | null> {
     this.logger.info(
       `Timeout ${packets.length} packets sent from ${this.chain(source)}`,
@@ -768,10 +1023,21 @@ export class Link {
     } = this.getEnds(source);
     const destSide = otherSide(source);
 
-    // We need a header that is after the timeout, not after the packet was committed
-    // This can get complex with timeout timestamps. Let's just update to latest
-    await dest.client.waitOneBlock();
-    const headerHeight = await this.updateClient(destSide);
+    let headerHeight: Height;
+    if (minProofHeight === undefined) {
+      // We need a header that is after the timeout, not after the packet was committed
+      // This can get complex with timeout timestamps. Let's just update to latest
+      await dest.client.waitOneBlock();
+      headerHeight = await this.updateClient(destSide);
+    }
+    else {
+      // An update can land below the header that classified the packets,
+      // as when a lagging beacon node serves an older finalized slot.
+      headerHeight = await this.updateClientToHeight(destSide, minProofHeight);
+      if (Number(headerHeight.revisionHeight) < minProofHeight) {
+        throw new Error(`timeout proof height ${headerHeight.revisionHeight} on ${this.otherChain(source)} is below ${minProofHeight}, the header the packets timed out at`);
+      }
+    }
 
     const rawPackets = packets.map(({
       packet,
@@ -816,11 +1082,61 @@ export class Link {
   }
 }
 
-const idDelim = ":";
-const packetId = (packet: Packet) =>
-  `${packet.destinationClient}${idDelim}${packet.sequence}`;
-const ackId = (packet: Packet) =>
-  `${packet.sourceClient}${idDelim}${packet.sequence}`;
+/** A chain's latest provable header: its height, and its time in seconds. */
+interface ProvableHeader {
+  readonly height: number
+  readonly time: number
+}
+
+interface SplitPackets {
+  readonly toSubmit: readonly PacketV2WithMetadata[]
+  readonly toTimeout: readonly PacketV2WithMetadata[]
+  readonly toWait: readonly PacketV2WithMetadata[]
+}
+
+/**
+ * What a scan of a window found: the events to act on, and those already
+ * acted on whose effect is not final yet, which hold the floor below them.
+ */
+interface Scan<T> {
+  readonly pending: T[]
+  readonly unsettled: T[]
+}
+
+const emptyScan = <T>(): Scan<T> => ({
+  pending: [],
+  unsettled: [],
+});
+
+/**
+ * The bound a scan hands back when it leaves events held: one below the
+ * earliest of them, so that the next round scans it again. The bound the
+ * scan reached would put the event below every later floor, never to be
+ * timed out or relayed again.
+ */
+const boundBefore = (bound: number, waiting: readonly {
+  height: number
+}[]): number =>
+  waiting.reduce((b, {
+    height,
+  }) => Math.min(b, height - 1), bound);
+
+/**
+ * The floor of the next scan: the bound this one reached, unless the floor
+ * already stood past it (a provable header read behind an earlier one, or a
+ * floor recorded before scans were bounded), which no scan may undercut.
+ */
+const nextFloor = (floor: number | undefined, bound: number): number =>
+  floor === undefined ? bound : Math.max(floor, bound);
+
+/**
+ * The client a packet's receipt is kept under, on its destination, and the
+ * one its commitment is kept under, on its source: filterUnreceived asks
+ * once per client, with every sequence, which stay bigints throughout, as a
+ * uint64 sequence past 2^53 has no exact number.
+ */
+const packetId = (packet: Packet) => packet.destinationClient;
+const ackId = (packet: Packet) => packet.sourceClient;
 
 export interface EndpointPair {
   readonly src: BaseEndpoint

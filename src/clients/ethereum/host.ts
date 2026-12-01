@@ -52,6 +52,9 @@ import {
 import type {
   EthereumIbcClient,
 } from "./IbcClient.js";
+import {
+  getLogsChunked,
+} from "./logs.js";
 
 const GNO_LC_TYPE = "10-gno";
 const NANOS = 1_000_000_000n;
@@ -486,7 +489,11 @@ export async function getClientStatus(c: EthereumIbcClient, clientId: string): P
   return ClientStatus.Active;
 }
 
-/** Consensus states stored after a height, from GnoLightClient's ClientUpdated logs (eth_getLogs over all blocks). */
+/**
+ * Consensus states stored after a height, from GnoLightClient's ClientUpdated
+ * logs: eth_getLogs from the chain config's fromBlock (the router's
+ * deployment block; 0 without one) to the tip, in chunks a public RPC accepts.
+ */
 export async function getConsensusStatesAfter(
   c: EthereumIbcClient,
   clientId: string,
@@ -502,20 +509,25 @@ export async function getConsensusStatesAfter(
   const lc = await lightClientAddress(c, clientId, at);
   const cs = await readClientState(c, clientId, at);
   let logs: RawLog[];
+  const start = BigInt(c.config.fromBlock ?? "0");
   try {
-    logs = await c.publicClient.request({
-      method: "eth_getLogs",
-      params: [
-        {
-          address: lc,
-          fromBlock: "0x0",
-          toBlock: toHex(tip),
-        },
-      ],
-    }) as typeof logs;
+    logs = await getLogsChunked(
+      (fromBlock, toBlock) => c.publicClient.request({
+        method: "eth_getLogs",
+        params: [
+          {
+            address: lc,
+            fromBlock: toHex(fromBlock),
+            toBlock: toHex(toBlock),
+          },
+        ],
+      }) as Promise<RawLog[]>,
+      start,
+      tip,
+    );
   }
   catch (err) {
-    throw new Error(`getConsensusStatesAfter: the node refused eth_getLogs over the client's lifetime: ${(err as Error).message}`);
+    throw new Error(`getConsensusStatesAfter: the node refused eth_getLogs over the client's lifetime (from block ${start}): ${(err as Error).message}`);
   }
   const heights = new Set<bigint>();
   for (const log of logs) {
