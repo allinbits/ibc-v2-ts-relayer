@@ -55,9 +55,6 @@ import {
   atomoneValidatorKeypair,
   gnoValidatorKeypair,
 } from "./helpers/forge-header";
-import {
-  setupGnoWhitelist,
-} from "./setup";
 
 const ATONE = "http://localhost:56657";
 const GNO = "http://localhost:46657";
@@ -110,7 +107,6 @@ function describeEvidence(evidence: MisbehaviourEvidence): string {
 // Path side A is AtomOne (ibctest-1), hosting the 10-gno client that tracks the
 // Gno chain; side B is Gno (dev), hosting the realm's Tendermint client that
 // tracks AtomOne.
-setupGnoWhitelist(GNO);
 
 beforeAll(async () => {
   narrate("Setting up: keys and gas prices for ibctest-1 (AtomOne) and dev (Gno)");

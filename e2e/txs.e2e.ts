@@ -52,9 +52,6 @@ import {
 import {
   setupIbcV2Extension,
 } from "../src/v2queries/ibc.ts";
-import {
-  setupGnoWhitelist,
-} from "./setup.ts";
 
 function ibcRegistry(): Registry {
   return new Registry([...defaultRegistryTypes, ["/ibc.core.channel.v2.MsgSendPacket", MsgSendPacket as unknown as GeneratedType]]);
@@ -80,7 +77,7 @@ export const transferFromGnoGRC = async (clientId: string, _sender: string, rece
   wallet.connect(provider);
   const result = await wallet.callMethod("gno.land/r/aib/ibc/apps/transfer", "Transfer", [clientId, receiver, denom, amount, BigInt(Math.floor(Date.now() / 1000) + 600).toString(), ""], TransactionEndpoint.BROADCAST_TX_COMMIT, (new Map()), (new Map()).set("ugnot", 3000000),
     {
-      gas_wanted: 80000000n,
+      gas_wanted: 90000000n,
       gas_fee: "1000000ugnot",
     });
   return result;
@@ -95,7 +92,7 @@ export const transferFromGno = async (clientId: string, _sender: string, receive
   wallet.connect(provider);
   const result = await wallet.callMethod("gno.land/r/aib/ibc/apps/transfer", "Transfer", [clientId, receiver, denom, amount, BigInt(Math.floor(Date.now() / 1000) + 600).toString(), ""], TransactionEndpoint.BROADCAST_TX_COMMIT, (new Map()).set(denom, amount), (new Map()).set("ugnot", 3000000),
     {
-      gas_wanted: 80000000n,
+      gas_wanted: 90000000n,
       gas_fee: "1000000ugnot",
     });
   return result;
@@ -142,8 +139,6 @@ export const transferFromTm = async (clientId: string, sender: string, receiver:
   return result;
 };
 describe("IBC Transfer Tests", async () => {
-  setupGnoWhitelist();
-
   const _marsClient = await connectComet("http://localhost:26657");
   const venusClient = await connectComet("http://localhost:36657");
   const atoneClient = await connectComet("http://localhost:56657");
@@ -232,7 +227,7 @@ describe("IBC Transfer Tests", async () => {
     },
     ).toEqual({
       denom: atoneVoucherOnGno,
-      balance: 10,
+      balance: "10",
       address: "g1z437dpuh5s4p64vtq09dulg6jzxpr2hd4q8r5x",
     });
 
@@ -262,7 +257,7 @@ describe("IBC Transfer Tests", async () => {
     },
     ).toEqual({
       denom: atoneVoucherOnGno,
-      balance: 0,
+      balance: "0",
       address: "g1z437dpuh5s4p64vtq09dulg6jzxpr2hd4q8r5x",
     });
 
