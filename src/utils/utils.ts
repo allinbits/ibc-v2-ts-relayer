@@ -111,7 +111,7 @@ export async function getPrefix(chainType: ChainType, node: string): Promise<str
       tmClient.disconnect();
     }
   }
-  else if (chainType === ChainType.Ethereum) {
+  else if (chainType === ChainType.Ethereum || chainType === ChainType.Arc) {
     return "0x";
   }
   else {

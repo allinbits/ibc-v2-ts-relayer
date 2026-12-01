@@ -29,6 +29,9 @@ import {
   Ack, AckV2, AckV2WithMetadata, AckWithMetadata, AnyClientState, AnyConsensusState, ChannelHandshakeProof, ChannelInfo, ClientStatus, ClientType, ConnectionHandshakeProof, ConsensusStateSummary, CreateChannelResult, CreateClientResult, CreateConnectionResult, DataProof, FullProof, HeaderSummary, MsgResult, PacketV2WithMetadata, PacketWithMetadata,
 } from "../types";
 import type {
+  ArcIbcClient,
+} from "./arc/IbcClient.js";
+import type {
   EthereumIbcClient,
 } from "./ethereum/IbcClient.js";
 import {
@@ -67,6 +70,15 @@ export function isGno(client: BaseIbcClient): client is GnoIbcClient {
 }
 export function isEthereum(client: BaseIbcClient): client is EthereumIbcClient {
   return client.clientType === ClientType.Ethereum;
+}
+/**
+ * Arc, an EVM chain running the same router as Ethereum. Its client extends
+ * Ethereum's, but isEthereum is false for it: Arc's finality is instant and
+ * its source side has no beacon chain. Test isArc before isEthereum where
+ * both apply, as an ArcIbcClient is also an EthereumIbcClient to the types.
+ */
+export function isArc(client: BaseIbcClient): client is ArcIbcClient {
+  return client.clientType === ClientType.Arc;
 }
 
 export function isTendermintClientState(clientState: object): clientState is TendermintClientState {

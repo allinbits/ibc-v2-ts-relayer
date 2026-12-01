@@ -24,6 +24,9 @@ import {
 } from "@gnolang/gno-types";
 
 import {
+  isArcConsensusState,
+} from "../clients/arc/types.js";
+import {
   isEthereumConsensusState,
 } from "../clients/ethereum/types.js";
 import {
@@ -53,6 +56,18 @@ export function summarizeConsensusState(
   consensusState: AnyConsensusState,
   timestampPrecision: ConsensusStateSummary["timestampPrecision"] = "nanoseconds",
 ): ConsensusStateSummary {
+  if (isArcConsensusState(consensusState)) {
+    // Arc consensus states carry the block time in seconds and the block's
+    // state root; their validator set is not hashed.
+    return {
+      revisionNumber: height.revisionNumber,
+      revisionHeight: height.revisionHeight,
+      timestampNanos: consensusState.timestamp.seconds * NANOS_PER_SECOND,
+      timestampPrecision: "seconds",
+      root: consensusState.stateRoot,
+      nextValidatorsHash: new Uint8Array(),
+    };
+  }
   if (isEthereumConsensusState(consensusState)) {
     // Ethereum consensus states carry the execution block time in seconds
     // and the execution state root; there is no validator set.

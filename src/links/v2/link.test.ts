@@ -1478,3 +1478,169 @@ describe("Link with an Ethereum RPC whose finalized block predates the send", ()
     expect(heights.packetHeightB).toBe(FINALIZED);
   });
 });
+
+/*
+ * Arc serves eth_getProof at its latest block only: a delivery's proofs are
+ * read in the snapshot its update takes, and proven at that snapshot's
+ * block, never at a height read before.
+ */
+describe("Link with Arc", () => {
+  const ARC_HEAD = 70500000;
+
+  function arcEnd() {
+    const client = {
+      chainId: "5042002",
+      clientType: ClientType.Arc,
+      revisionHeight: height,
+      estimatedBlockTime: 1,
+      eventProofOffset: vi.fn(async () => 0),
+      latestHeader: vi.fn(async () => ({
+        height: ARC_HEAD,
+        time: {
+          seconds: 1793703243n,
+          nanos: 0,
+        },
+      })),
+      waitOneBlock: vi.fn(async () => undefined),
+      getPacketProofV2: vi.fn(async (_p: PacketV2, at: Height) => ({
+        data: new Uint8Array(),
+        proof: Uint8Array.of(1),
+        proofHeight: at,
+      })),
+      getAckProofV2: vi.fn(async (_p: PacketV2, at: Height) => ({
+        data: new Uint8Array(),
+        proof: Uint8Array.of(3),
+        proofHeight: at,
+      })),
+      getTimeoutProofV2: vi.fn(async (_p: PacketV2, at: Height) => ({
+        data: new Uint8Array(),
+        proof: Uint8Array.of(2),
+        proofHeight: at,
+      })),
+      timeoutPacketsV2: vi.fn(),
+    };
+    return {
+      end: {
+        clientID: "client-0",
+        client,
+      } as unknown as BaseEndpoint,
+      client,
+    };
+  }
+
+  function gnoArcEnd(snapshotAt: number) {
+    const client = {
+      chainId: "test-arc-1",
+      clientType: ClientType.Gno,
+      updateClient: vi.fn(),
+      updateArcClient: vi.fn(async () => height(snapshotAt)),
+      receivePacketsV2: vi.fn(async () => ({
+        events: [],
+        transactionHash: "",
+        height: 77,
+      })),
+      acknowledgePacketsV2: vi.fn(async () => ({
+        events: [],
+        transactionHash: "",
+        height: 78,
+      })),
+      timeoutPacketsV2: vi.fn(async () => ({
+        events: [],
+        transactionHash: "",
+        height: 79,
+      })),
+    };
+    return {
+      end: {
+        clientID: "arc-1",
+        client,
+      } as unknown as BaseEndpoint,
+      client,
+    };
+  }
+
+  const arcPacket = PacketV2.fromPartial({
+    sequence: 3n,
+    sourceClient: "client-0",
+    destinationClient: "arc-1",
+    timeoutTimestamp: 1893703243n,
+  });
+
+  it("proves Arc's packets in the snapshot of the update that carries them", async () => {
+    const arc = arcEnd();
+    const gno = gnoArcEnd(ARC_HEAD + 2);
+    const link = new Link(gno.end, arc.end, logger);
+
+    await link.relayPackets("B", [
+      {
+        packet: arcPacket,
+        height: ARC_HEAD - 5,
+      },
+    ]);
+    expect(gno.client.updateClient).not.toHaveBeenCalled();
+    const [clientId, src, paths] = gno.client.updateArcClient.mock.calls[0] as unknown as [string, unknown, Uint8Array[]];
+    expect(clientId).toBe("arc-1");
+    expect(src).toBe(arc.client);
+    expect(paths.map(p => Buffer.from(p).toString("hex"))).toEqual([Buffer.from("client-0\x01\x00\x00\x00\x00\x00\x00\x00\x03", "latin1").toString("hex")]);
+    expect(arc.client.getPacketProofV2.mock.calls[0][1]).toEqual(height(ARC_HEAD + 2));
+    const [, , proofHeight] = gno.client.receivePacketsV2.mock.calls[0] as unknown as [unknown, unknown, Height];
+    expect(proofHeight).toEqual(height(ARC_HEAD + 2));
+  });
+
+  it("proves Arc's acks at the commitment of the ack, in the update's snapshot", async () => {
+    const arc = arcEnd();
+    const gno = gnoArcEnd(ARC_HEAD + 1);
+    const gnoPacket = PacketV2.fromPartial({
+      sequence: 4n,
+      sourceClient: "arc-1",
+      destinationClient: "client-0",
+      timeoutTimestamp: 1893703243n,
+    });
+    await new Link(gno.end, arc.end, logger).relayAcks("B", [
+      {
+        acknowledgement: Uint8Array.of(1),
+        originalPacket: gnoPacket,
+        height: ARC_HEAD,
+        txHash: "",
+        txEvents: [],
+      },
+    ]);
+    const [, , paths] = gno.client.updateArcClient.mock.calls[0] as unknown as [string, unknown, Uint8Array[]];
+    expect(Buffer.from(paths[0]).toString("latin1")).toBe("client-0\x03\x00\x00\x00\x00\x00\x00\x00\x04");
+    expect(arc.client.getAckProofV2.mock.calls[0][1]).toEqual(height(ARC_HEAD + 1));
+  });
+
+  it("proves a gno packet's timeout on Arc by the receipt path, in the update's snapshot", async () => {
+    const arc = arcEnd();
+    const gno = gnoArcEnd(ARC_HEAD + 3);
+    const gnoPacket = PacketV2.fromPartial({
+      sequence: 5n,
+      sourceClient: "arc-1",
+      destinationClient: "client-0",
+      timeoutTimestamp: 1n,
+    });
+    await new Link(gno.end, arc.end, logger).timeoutPackets("A", [
+      {
+        packet: gnoPacket,
+        height: 10,
+      },
+    ], ARC_HEAD);
+    const [, , paths] = gno.client.updateArcClient.mock.calls[0] as unknown as [string, unknown, Uint8Array[]];
+    expect(Buffer.from(paths[0]).toString("latin1")).toBe("client-0\x02\x00\x00\x00\x00\x00\x00\x00\x05");
+    expect(arc.client.getTimeoutProofV2.mock.calls[0][1]).toEqual(height(ARC_HEAD + 3));
+    const [, , proofHeight] = gno.client.timeoutPacketsV2.mock.calls[0] as unknown as [unknown, unknown, Height];
+    expect(proofHeight).toEqual(height(ARC_HEAD + 3));
+  });
+
+  it("refuses a snapshot below the events it must prove", async () => {
+    const arc = arcEnd();
+    const gno = gnoArcEnd(ARC_HEAD - 10);
+    await expect(new Link(gno.end, arc.end, logger).relayPackets("B", [
+      {
+        packet: arcPacket,
+        height: ARC_HEAD - 5,
+      },
+    ])).rejects.toThrow(/below the needed/);
+    expect(gno.client.receivePacketsV2).not.toHaveBeenCalled();
+  });
+});

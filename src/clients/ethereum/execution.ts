@@ -31,23 +31,33 @@ function quantity(v: string): Hex {
 
 export interface ExecutionHeader {
   rlp: Uint8Array
+  hash: Uint8Array
   number: bigint
   timestamp: bigint
   stateRoot: Uint8Array
 }
 
-/** The execution block header with the given hash, its RLP checked against the hash. */
-export async function executionHeader(client: EthereumPublicClient, blockHash: string): Promise<ExecutionHeader> {
-  const block = await client.request({
-    method: "eth_getBlockByHash",
-    params: [blockHash as Hex, false],
-  }) as unknown as Record<string, string> | null;
-  if (!block) {
-    throw new Error(`execution block ${blockHash} not found`);
+/**
+ * The execution block header with the given hash, or at the given number,
+ * its RLP checked against the hash (the node's, for a number).
+ */
+export async function executionHeader(client: EthereumPublicClient, block: string | bigint): Promise<ExecutionHeader> {
+  const fields = await client.request(typeof block === "bigint"
+    ? {
+      method: "eth_getBlockByNumber",
+      params: [toHex(block), false],
+    }
+    : {
+      method: "eth_getBlockByHash",
+      params: [block as Hex, false],
+    }) as unknown as Record<string, string> | null;
+  if (!fields) {
+    throw new Error(`execution block ${block} not found`);
   }
+  const blockHash = typeof block === "bigint" ? fields.hash : block;
   const items: Hex[] = [];
   for (const [name, isNumber] of HEADER_FIELDS) {
-    const v = block[name];
+    const v = fields[name];
     if (typeof v !== "string") {
       break;
     }
@@ -59,9 +69,10 @@ export async function executionHeader(client: EthereumPublicClient, blockHash: s
   }
   return {
     rlp,
-    number: BigInt(block.number),
-    timestamp: BigInt(block.timestamp),
-    stateRoot: hexToBytes(block.stateRoot as Hex),
+    hash: hexToBytes(blockHash as Hex),
+    number: BigInt(fields.number),
+    timestamp: BigInt(fields.timestamp),
+    stateRoot: hexToBytes(fields.stateRoot as Hex),
   };
 }
 

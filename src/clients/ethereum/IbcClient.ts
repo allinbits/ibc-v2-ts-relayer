@@ -63,7 +63,7 @@ export type EthereumWalletClient = WalletClient<HttpTransport, undefined, Accoun
 // viem's types assume strict mode, which this repo does not enable: without
 // strictNullChecks its inferred client types do not line up, so they are
 // cast to the declared ones here, in one place.
-function newPublicClient(url: string): EthereumPublicClient {
+export function newPublicClient(url: string): EthereumPublicClient {
   return createPublicClient({
     transport: http(url),
   }) as unknown as EthereumPublicClient;
@@ -101,12 +101,13 @@ export class EthereumIbcClient extends BaseIbcClient<EthereumIbcClientTypes> {
    */
   public readonly pendingClients = new Map<string, `0x${string}`>();
 
-  private constructor(
+  protected constructor(
     chainId: string,
     rpcEndpoint: string,
     account: Account,
     config: EthereumChainConfig,
     options: EthereumIbcClientOptions,
+    clientType: ClientType = ClientType.Ethereum,
   ) {
     super({
       chainId,
@@ -116,7 +117,7 @@ export class EthereumIbcClient extends BaseIbcClient<EthereumIbcClientTypes> {
       estimatedBlockTime: options.estimatedBlockTime ?? 12000,
       estimatedIndexerTime: 0,
       revisionNumber: 0n,
-      clientType: ClientType.Ethereum,
+      clientType,
     });
     this.account = account;
     this.config = config;

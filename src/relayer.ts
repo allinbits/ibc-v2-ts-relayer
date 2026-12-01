@@ -20,6 +20,12 @@ import {
 import * as winston from "winston";
 
 import {
+  ArcIbcClient,
+} from "./clients/arc/IbcClient.js";
+import {
+  ArcChainConfig,
+} from "./clients/arc/types.js";
+import {
   BaseIbcClient,
 } from "./clients/BaseIbcClient.js";
 import {
@@ -48,7 +54,7 @@ import {
   closeDB,
 } from "./storage/sqlite.js";
 import {
-  ChainFeesExtensions, ChainType, ClientStatus, MisbehaviourStatus, RelayedHeights, RelayPaths,
+  ChainFeesExtensions, ChainType, ClientStatus, isEvmChainType, MisbehaviourStatus, RelayedHeights, RelayPaths,
 } from "./types/index.js";
 import {
   getSigner,
@@ -108,13 +114,12 @@ export class Relayer extends EventEmitter {
     const signerB = await getSigner(chainIdB, chainTypeB, {
       prefix: prefixB,
     });
-    // Ethereum prices its own gas (EIP-1559).
-    const feesA = chainTypeA === ChainType.Ethereum ? undefined : await storage.getChainFees(chainIdA);
-    // Ethereum prices its own gas (EIP-1559).
-    const feesB = chainTypeB === ChainType.Ethereum ? undefined : await storage.getChainFees(chainIdB);
+    // Ethereum and Arc price their own gas (EIP-1559).
+    const feesA = isEvmChainType(chainTypeA) ? undefined : await storage.getChainFees(chainIdA);
+    const feesB = isEvmChainType(chainTypeB) ? undefined : await storage.getChainFees(chainIdB);
 
-    const clientA = chainTypeA === ChainType.Ethereum
-      ? await this.connectEthereumClient(chainIdA, nodeA)
+    const clientA = isEvmChainType(chainTypeA)
+      ? await this.connectEvmClient(chainIdA, chainTypeA, nodeA)
       : chainTypeA === ChainType.Cosmos
         ? await TendermintIbcClient.connectWithSigner(nodeA, signerA as OfflineSigner, {
           senderAddress: await getSenderAddress(signerA as OfflineSigner, chainIdA),
@@ -132,8 +137,8 @@ export class Relayer extends EventEmitter {
           estimatedBlockTime: 6000,
           maxDeposit: feesA.extensions?.maxDeposit,
         });
-    const clientB = chainTypeB === ChainType.Ethereum
-      ? await this.connectEthereumClient(chainIdB, nodeB)
+    const clientB = isEvmChainType(chainTypeB)
+      ? await this.connectEvmClient(chainIdB, chainTypeB, nodeB)
       : chainTypeB === ChainType.Cosmos
         ? await TendermintIbcClient.connectWithSigner(nodeB, signerB as OfflineSigner, {
           senderAddress: await getSenderAddress(signerB as OfflineSigner, chainIdB),
@@ -293,10 +298,40 @@ export class Relayer extends EventEmitter {
     await storage.setChainConfig(chainId, entries);
   }
 
-  private async connectEthereumClient(chainId: string, node: string): Promise<EthereumIbcClient> {
-    const account = await getSigner(chainId, ChainType.Ethereum) as Account;
-    const config = await storage.getChainConfig(chainId) as unknown as EthereumChainConfig;
-    return EthereumIbcClient.connectWithSigner(node, account, config, {
+  /**
+   * Stores the settings of an Arc chain: its ICS26 router and, optionally,
+   * the RPCs serving arc_getCertificate and latest-block eth_getProof, and
+   * the router's deployment block.
+   */
+  async addArcChain(chainId: string, config: ArcChainConfig) {
+    const entries: Record<string, string> = {
+      router: config.router,
+    };
+    if (config.certRpc) {
+      entries.certRpc = config.certRpc;
+    }
+    if (config.proofRpc) {
+      entries.proofRpc = config.proofRpc;
+    }
+    if (config.fromBlock !== undefined) {
+      if (!/^\d+$/.test(config.fromBlock)) {
+        throw new Error(`fromBlock must be a block number in decimal digits, not "${config.fromBlock}"`);
+      }
+      entries.fromBlock = config.fromBlock;
+    }
+    await storage.setChainConfig(chainId, entries);
+  }
+
+  // Connects an Ethereum or Arc chain, with its stored chain settings.
+  private async connectEvmClient(chainId: string, chainType: ChainType, node: string): Promise<EthereumIbcClient> {
+    const account = await getSigner(chainId, chainType) as Account;
+    const config = await storage.getChainConfig(chainId);
+    if (chainType === ChainType.Arc) {
+      return ArcIbcClient.connectWithSigner(node, account, config as unknown as ArcChainConfig, {
+        logger: this.logger,
+      });
+    }
+    return EthereumIbcClient.connectWithSigner(node, account, config as unknown as EthereumChainConfig, {
       logger: this.logger,
     });
   }
@@ -314,13 +349,13 @@ export class Relayer extends EventEmitter {
     const signerB = await getSigner(path.chainIdB, path.chainTypeB, {
       prefix: prefixB,
     });
-    const feesA = path.chainTypeA === ChainType.Ethereum ? undefined : await storage.getChainFees(path.chainIdA);
-    const feesB = path.chainTypeB === ChainType.Ethereum ? undefined : await storage.getChainFees(path.chainIdB);
+    const feesA = isEvmChainType(path.chainTypeA) ? undefined : await storage.getChainFees(path.chainIdA);
+    const feesB = isEvmChainType(path.chainTypeB) ? undefined : await storage.getChainFees(path.chainIdB);
     this.logger.info(`Using signer for chain ${path.chainIdA} with prefix ${prefixA}`);
     this.logger.info(`Using signer for chain ${path.chainIdB} with prefix ${prefixB}`);
 
-    const clientA = path.chainTypeA === ChainType.Ethereum
-      ? await this.connectEthereumClient(path.chainIdA, path.nodeA)
+    const clientA = isEvmChainType(path.chainTypeA)
+      ? await this.connectEvmClient(path.chainIdA, path.chainTypeA, path.nodeA)
       : path.chainTypeA === ChainType.Cosmos
         ? await TendermintIbcClient.connectWithSigner(path.nodeA, signerA as OfflineSigner, {
           senderAddress: await getSenderAddress(signerA as OfflineSigner, path.chainIdA),
@@ -336,8 +371,8 @@ export class Relayer extends EventEmitter {
           gasAdjustment: feesA.gasAdjustment > 1.4 ? feesA.gasAdjustment : 2,
           maxDeposit: feesA.extensions?.maxDeposit,
         });
-    const clientB = path.chainTypeB === ChainType.Ethereum
-      ? await this.connectEthereumClient(path.chainIdB, path.nodeB)
+    const clientB = isEvmChainType(path.chainTypeB)
+      ? await this.connectEvmClient(path.chainIdB, path.chainTypeB, path.nodeB)
       : path.chainTypeB === ChainType.Cosmos
         ? await TendermintIbcClient.connectWithSigner(path.nodeB, signerB as OfflineSigner, {
           senderAddress: await getSenderAddress(signerB as OfflineSigner, path.chainIdB),

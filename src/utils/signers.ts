@@ -53,7 +53,7 @@ export const getSigner = async (chainId: string, chainType: ChainType, options?:
       });
     }
   }
-  else if (chainType === ChainType.Ethereum) {
+  else if (chainType === ChainType.Ethereum || chainType === ChainType.Arc) {
     if (typeof window !== "undefined") {
       throw new Error("Browser Ethereum signing not supported yet");
     }

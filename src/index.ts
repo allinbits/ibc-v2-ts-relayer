@@ -155,6 +155,31 @@ program.command("add-ethereum-chain")
       process.exit(1);
     }
   });
+program.command("add-arc-chain")
+  .description("Add the settings of an Arc chain: its ICS26 router and the RPCs serving commit certificates and latest-block proofs")
+  .requiredOption("-c, --chain-id <chainId>", "EVM chain ID, e.g. 5042002 (Arc testnet)")
+  .requiredOption("-r, --router <address>", "ICS26Router address")
+  .option("--cert-rpc <url>", "RPC serving arc_getCertificate (default: https://rpc.testnet.arc.io on the testnet, else the path's node)")
+  .option("-p, --proof-rpc <url>", "RPC serving eth_getProof at the latest block (default: https://rpc.drpc.testnet.arc.io on the testnet, else the path's node)")
+  .option("-f, --from-block <block>", "The router's deployment block: log scans start there instead of block 0, which public RPCs refuse")
+  .action(async (options) => {
+    try {
+      const relayer = new Relayer(log);
+      await relayer.addArcChain(options.chainId, {
+        router: options.router,
+        certRpc: options.certRpc,
+        proofRpc: options.proofRpc,
+        fromBlock: options.fromBlock,
+      });
+    }
+    catch (error) {
+      log.error("Failed to add Arc chain", {
+        error,
+        chainId: options.chainId,
+      });
+      process.exit(1);
+    }
+  });
 program.command("relay")
   .description("Relay packets between chains")
   .action(async () => {
